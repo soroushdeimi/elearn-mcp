@@ -3,9 +3,12 @@
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import threading
+import time
 
+import httpx
 import redis.exceptions
 from celery import Celery, chord, group
 from kombu.exceptions import OperationalError
@@ -91,12 +94,42 @@ def watch_round(channels: list[str]) -> list[dict]:
     return watch.run_once(_accounts(), watch.STATE_PATH, channels)
 
 
+WORKER_SYSTEM = (
+    "You are a worker on one part of a larger task. Do exactly what the task says. "
+    "If something is unclear or missing, say so instead of guessing. "
+    "Reply with the result only."
+)
+
+
+def backends_info() -> dict:
+    command = os.environ.get("ELEARN_AGENT_CMD", "elearn-agent")
+    return {
+        "backend": os.environ.get("ELEARN_WORKER_BACKEND", "command"),
+        "command": command,
+        "command_found": shutil.which(command) is not None,
+        "http_base_url": os.environ.get("ELEARN_WORKER_BASE_URL") or None,
+        "http_model": os.environ.get("ELEARN_WORKER_MODEL") or None,
+        "http_key_set": bool(os.environ.get("ELEARN_WORKER_API_KEY")),
+    }
+
+
 @app.task(name="elearn.agent", bind=True, soft_time_limit=1800, time_limit=1900)
 def agent_job(self, prompt: str, workdir: str, model: str = "", max_turns: int = 60) -> dict:
     workdir = pathlib.Path(workdir).expanduser().resolve()
     if not workdir.is_relative_to(JOBS_ROOT.resolve()):
         raise ValueError(f"workdir must be inside {JOBS_ROOT}")
     workdir.mkdir(parents=True, exist_ok=True)
+    backend = os.environ.get("ELEARN_WORKER_BACKEND", "command")
+    if backend == "command":
+        return _agent_job_command(self, prompt, workdir, model, max_turns)
+    if backend == "http":
+        return _agent_job_http(self, prompt, workdir, model)
+    raise ValueError(f"unknown worker backend: {backend}")
+
+
+def _agent_job_command(
+    self, prompt: str, workdir: pathlib.Path, model: str, max_turns: int
+) -> dict:
     command = [
         os.environ.get("ELEARN_AGENT_CMD", "elearn-agent"),
         "-p",
@@ -135,6 +168,14 @@ def agent_job(self, prompt: str, workdir: str, model: str = "", max_turns: int =
     try:
         data = json.loads(proc.stdout)
     except ValueError:
+        if proc.returncode == 0:
+            return {
+                "workdir": str(workdir),
+                "result": proc.stdout.strip()[:20000],
+                "is_error": False,
+                "duration_s": 0,
+                "cost_usd": None,
+            }
         return {
             "workdir": str(workdir),
             "result": proc.stderr[:500],
@@ -148,6 +189,75 @@ def agent_job(self, prompt: str, workdir: str, model: str = "", max_turns: int =
         "is_error": data.get("is_error", False) or proc.returncode != 0,
         "duration_s": data.get("duration_ms", 0) / 1000,
         "cost_usd": data.get("total_cost_usd"),
+    }
+
+
+def _agent_job_http(self, prompt: str, workdir: pathlib.Path, model: str) -> dict:
+    from elearn_mcp import notify
+
+    base = os.environ.get("ELEARN_WORKER_BASE_URL", "").rstrip("/")
+    if not base:
+        raise ValueError("ELEARN_WORKER_BASE_URL is not set")
+    model = model or os.environ.get("ELEARN_WORKER_MODEL", "")
+    if not model:
+        raise ValueError("ELEARN_WORKER_MODEL is not set")
+    key = notify.secret("ELEARN_WORKER_API_KEY")
+    headers = {}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    task_id = self.request.id or "local"
+    jobs_dir = workdir / ".jobs"
+    jobs_dir.mkdir(exist_ok=True)
+    started = time.monotonic()
+    try:
+        resp = httpx.post(
+            f"{base}/chat/completions",
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": WORKER_SYSTEM},
+                    {"role": "user", "content": prompt},
+                ],
+            },
+            headers=headers,
+            timeout=600,
+        )
+    except httpx.HTTPError as e:
+        return {
+            "workdir": str(workdir),
+            "result": f"http error: {type(e).__name__}",
+            "is_error": True,
+            "duration_s": time.monotonic() - started,
+            "cost_usd": None,
+        }
+    duration_s = time.monotonic() - started
+    if resp.status_code >= 400:
+        return {
+            "workdir": str(workdir),
+            "result": f"http {resp.status_code}: {resp.text[:300]}",
+            "is_error": True,
+            "duration_s": duration_s,
+            "cost_usd": None,
+        }
+    try:
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return {
+            "workdir": str(workdir),
+            "result": f"bad response: {resp.text[:300]}",
+            "is_error": True,
+            "duration_s": duration_s,
+            "cost_usd": None,
+        }
+    (workdir / "RESULT.md").write_text(text)
+    (jobs_dir / f"{task_id}.json").write_text(resp.text)
+    return {
+        "workdir": str(workdir),
+        "result": text[:20000],
+        "is_error": False,
+        "duration_s": duration_s,
+        "cost_usd": None,
     }
 
 

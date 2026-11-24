@@ -102,6 +102,8 @@ WORKER_SYSTEM = (
 
 
 def backends_info() -> dict:
+    from elearn_mcp import notify
+
     command = os.environ.get("ELEARN_AGENT_CMD", "elearn-agent")
     return {
         "backend": os.environ.get("ELEARN_WORKER_BACKEND", "command"),
@@ -109,7 +111,7 @@ def backends_info() -> dict:
         "command_found": shutil.which(command) is not None,
         "http_base_url": os.environ.get("ELEARN_WORKER_BASE_URL") or None,
         "http_model": os.environ.get("ELEARN_WORKER_MODEL") or None,
-        "http_key_set": bool(os.environ.get("ELEARN_WORKER_API_KEY")),
+        "http_key_set": bool(notify.secret("ELEARN_WORKER_API_KEY")),
     }
 
 
@@ -242,6 +244,8 @@ def _agent_job_http(self, prompt: str, workdir: pathlib.Path, model: str) -> dic
     try:
         data = resp.json()
         text = data["choices"][0]["message"]["content"]
+        if not isinstance(text, str):
+            raise TypeError("content is not text")
     except (ValueError, KeyError, IndexError, TypeError):
         return {
             "workdir": str(workdir),
@@ -250,8 +254,8 @@ def _agent_job_http(self, prompt: str, workdir: pathlib.Path, model: str) -> dic
             "duration_s": duration_s,
             "cost_usd": None,
         }
-    (workdir / "RESULT.md").write_text(text)
-    (jobs_dir / f"{task_id}.json").write_text(resp.text)
+    (workdir / "RESULT.md").write_text(text, encoding="utf-8")
+    (jobs_dir / f"{task_id}.json").write_text(resp.text, encoding="utf-8")
     return {
         "workdir": str(workdir),
         "result": text[:20000],

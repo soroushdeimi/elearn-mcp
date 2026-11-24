@@ -221,3 +221,40 @@ class TestOcrPdf:
             ocr_pdf(pdf)
         leftovers = [p.name for p in (Path(pdf).with_suffix(".pdf.ocr")).iterdir()]
         assert leftovers == []
+
+
+def test_det_header_without_closing_tag_has_no_content():
+    assert clean_output("<PAGE><|det|>a [0,0,1,1] dangling<|det|>b [1,1,2,2]<|/det|>kept") == [
+        "kept"
+    ]
+
+
+def test_empty_output_is_an_error_and_not_cached(tmp_path, monkeypatch):
+    path = make_pdf(tmp_path, 2)
+    tool = tmp_path / "ocr-tool"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("ELEARN_OCR_BIN", str(tool))
+
+    def run(cmd, **kwargs):  # exits 0 but writes nothing
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ocr.subprocess, "run", run)
+    with pytest.raises(OcrError, match="no output"):
+        ocr_pdf(path)
+    assert list(Path(str(path) + ".ocr").iterdir()) == []
+
+
+def test_persian_output_round_trips_as_utf8(tmp_path, monkeypatch):
+    path = make_pdf(tmp_path, 1)
+    tool = tmp_path / "ocr-tool"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("ELEARN_OCR_BIN", str(tool))
+
+    def run(cmd, **kwargs):
+        Path(cmd[cmd.index("--out") + 1]).write_text("<PAGE>درس هوش مصنوعی", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ocr.subprocess, "run", run)
+    assert ocr_pdf(path) == "## page 1\n\nدرس هوش مصنوعی"

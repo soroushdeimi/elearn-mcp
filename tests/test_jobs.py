@@ -386,6 +386,9 @@ def test_backends_info(monkeypatch):
     monkeypatch.delenv("ELEARN_WORKER_MODEL", raising=False)
     monkeypatch.setenv("ELEARN_WORKER_API_KEY", "top-secret")
     monkeypatch.setattr(jobs.shutil, "which", lambda cmd: None)
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: "top-secret")
     info = jobs.backends_info()
     assert info == {
         "backend": "command",
@@ -405,6 +408,9 @@ def test_backends_info_env(monkeypatch):
     monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
     monkeypatch.delenv("ELEARN_WORKER_API_KEY", raising=False)
     monkeypatch.setattr(jobs.shutil, "which", lambda cmd: "/usr/bin/my-agent")
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: None)
     info = jobs.backends_info()
     assert info["backend"] == "http"
     assert info["command"] == "my-agent"
@@ -412,3 +418,30 @@ def test_backends_info_env(monkeypatch):
     assert info["http_base_url"] == "https://api.example.com"
     assert info["http_model"] == "m"
     assert info["http_key_set"] is False
+
+
+def test_backends_info_sees_keychain_key(monkeypatch):
+    monkeypatch.delenv("ELEARN_WORKER_API_KEY", raising=False)
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: "from-keychain")
+    info = jobs.backends_info()
+    assert info["http_key_set"] is True
+    assert "from-keychain" not in json.dumps(info)
+
+
+def test_agent_job_http_null_content_is_bad_response(jobs_root, monkeypatch, respx_mock):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: None)
+    body = json.dumps({"choices": [{"message": {"content": None}}]})
+    respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=httpx.Response(200, text=body)
+    )
+    out = jobs.agent_job("p", str(jobs_root / "h9"))
+    assert out["is_error"] is True
+    assert out["result"].startswith("bad response")
+    assert not (jobs_root / "h9" / "RESULT.md").exists()

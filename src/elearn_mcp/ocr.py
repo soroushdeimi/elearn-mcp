@@ -39,7 +39,8 @@ def clean_output(raw: str) -> list[str]:
     for page in pages:
         blocks = []
         for part in page.split(DET)[1:]:
-            content = part.split(DET_END, 1)[1] if DET_END in part else part
+            # like upstream: a header without its closing tag has no content
+            content = part.split(DET_END, 1)[1] if DET_END in part else ""
             content = content.strip()
             if content:
                 blocks.append(content)
@@ -110,10 +111,12 @@ def ocr_pdf(path, first_page: int = 1, pages: int | None = None, batch: int = 8)
                 tmp.unlink(missing_ok=True)
                 tail = (proc.stdout + proc.stderr)[-300:]
                 raise OcrError(f"ocr failed on pages {k}-{k + n - 1}: {tail}")
-            if not tmp.exists():
+            # mkstemp made the file already, so an empty file means the tool wrote nothing
+            if not tmp.exists() or tmp.stat().st_size == 0:
+                tmp.unlink(missing_ok=True)
                 raise OcrError(f"ocr produced no output for pages {k}-{k + n - 1}")
             tmp.rename(cache_file)
-        pages_text = clean_output(cache_file.read_text())
+        pages_text = clean_output(cache_file.read_text(encoding="utf-8"))
         if len(pages_text) == n:
             per_page = [f"## page {k + i}\n\n{text}" for i, text in enumerate(pages_text)]
             sections.append("\n\n".join(per_page))

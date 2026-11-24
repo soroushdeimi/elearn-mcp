@@ -2,6 +2,7 @@ import json
 import subprocess
 import types
 
+import httpx
 import pytest
 from kombu.exceptions import OperationalError
 
@@ -79,17 +80,33 @@ def test_agent_job_agent_cmd_env(jobs_root, monkeypatch):
     assert kwargs["env"]["ELEARN_AGENT_MODEL"] == "other-model"
 
 
-def test_agent_job_non_json_stdout(jobs_root, monkeypatch):
+def test_agent_job_non_json_stdout_rc0_is_result(jobs_root, monkeypatch):
     monkeypatch.setattr(jobs.subprocess, "run", fake_run("not json", stderr="boom happened"))
+    out = jobs.agent_job("p", str(jobs_root / "w3"))
+    assert out["is_error"] is False
+    assert out["result"] == "not json"
+
+
+def test_agent_job_non_json_stdout_rc1_is_error(jobs_root, monkeypatch):
+    monkeypatch.setattr(
+        jobs.subprocess, "run", fake_run("not json", stderr="boom happened", returncode=1)
+    )
     out = jobs.agent_job("p", str(jobs_root / "w3"))
     assert out["is_error"] is True
     assert out["result"] == "boom happened"
 
 
 def test_agent_job_non_json_stdout_truncates_stderr(jobs_root, monkeypatch):
-    monkeypatch.setattr(jobs.subprocess, "run", fake_run("x", stderr="e" * 1000))
+    monkeypatch.setattr(jobs.subprocess, "run", fake_run("x", stderr="e" * 1000, returncode=1))
     out = jobs.agent_job("p", str(jobs_root / "w3b"))
     assert out["result"] == "e" * 500
+
+
+def test_agent_job_non_json_stdout_truncates_to_20000(jobs_root, monkeypatch):
+    monkeypatch.setattr(jobs.subprocess, "run", fake_run("s" * 25000))
+    out = jobs.agent_job("p", str(jobs_root / "w3c"))
+    assert out["is_error"] is False
+    assert out["result"] == "s" * 20000
 
 
 def test_agent_job_nonzero_returncode_is_error(jobs_root, monkeypatch):
@@ -219,3 +236,179 @@ def test_agent_job_json_without_result(jobs_root, monkeypatch):
     out = jobs.agent_job("p", str(jobs_root / "w3"))
     assert out["is_error"] is True
     assert out["result"] == ""
+
+
+def http_body(text="http answer"):
+    return json.dumps({"choices": [{"message": {"role": "assistant", "content": text}}]})
+
+
+def test_agent_job_http_success(jobs_root, monkeypatch, respx_mock):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com/v1/")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "env-model")
+    monkeypatch.delenv("ELEARN_WORKER_API_KEY", raising=False)
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: None)
+    route = respx_mock.post("https://api.example.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=http_body())
+    )
+    out = jobs.agent_job("p", str(jobs_root / "h1"))
+    assert out["is_error"] is False
+    assert out["result"] == "http answer"
+    assert out["cost_usd"] is None
+    assert out["duration_s"] >= 0
+    assert (jobs_root / "h1" / "RESULT.md").read_text() == "http answer"
+    task_id = jobs.agent_job.request.id or "local"
+    assert (jobs_root / "h1" / ".jobs" / f"{task_id}.json").read_text() == http_body()
+    request = route.calls.last.request
+    assert "Authorization" not in request.headers
+    sent = json.loads(request.content)
+    assert sent["model"] == "env-model"
+    assert sent["messages"][0] == {"role": "system", "content": jobs.WORKER_SYSTEM}
+    assert sent["messages"][1] == {"role": "user", "content": "p"}
+
+
+def test_agent_job_http_auth_header(jobs_root, monkeypatch, respx_mock):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: "sekret-key")
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=httpx.Response(200, text=http_body())
+    )
+    out = jobs.agent_job("p", str(jobs_root / "h2"))
+    assert out["is_error"] is False
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer sekret-key"
+    key = "sekret-key"
+    assert key not in json.dumps(out)
+    for f in (jobs_root / "h2").rglob("*"):
+        if f.is_file():
+            assert key not in f.read_text()
+
+
+def test_agent_job_http_model_arg_beats_env(jobs_root, monkeypatch, respx_mock):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "env-model")
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: None)
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=httpx.Response(200, text=http_body())
+    )
+    jobs.agent_job("p", str(jobs_root / "h3"), model="arg-model")
+    assert json.loads(route.calls.last.request.content)["model"] == "arg-model"
+
+
+def test_agent_job_http_missing_base(jobs_root, monkeypatch):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.delenv("ELEARN_WORKER_BASE_URL", raising=False)
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    with pytest.raises(ValueError, match="ELEARN_WORKER_BASE_URL is not set"):
+        jobs.agent_job("p", str(jobs_root / "h4"))
+
+
+def test_agent_job_http_missing_model(jobs_root, monkeypatch):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.delenv("ELEARN_WORKER_MODEL", raising=False)
+    with pytest.raises(ValueError, match="ELEARN_WORKER_MODEL is not set"):
+        jobs.agent_job("p", str(jobs_root / "h5"))
+
+
+def test_agent_job_http_500(jobs_root, monkeypatch, respx_mock):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: None)
+    respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=httpx.Response(500, text="internal failure")
+    )
+    out = jobs.agent_job("p", str(jobs_root / "h6"))
+    assert out["is_error"] is True
+    assert out["result"] == "http 500: internal failure"
+
+
+def test_agent_job_http_connect_timeout(jobs_root, monkeypatch, respx_mock):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: None)
+    respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=httpx.ConnectTimeout("timed out")
+    )
+    out = jobs.agent_job("p", str(jobs_root / "h7"))
+    assert out["is_error"] is True
+    assert out["result"] == "http error: ConnectTimeout"
+
+
+def test_agent_job_http_bad_response(jobs_root, monkeypatch, respx_mock):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    from elearn_mcp import notify
+
+    monkeypatch.setattr(notify, "secret", lambda name: None)
+    respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=httpx.Response(200, text=json.dumps({"choices": []}))
+    )
+    out = jobs.agent_job("p", str(jobs_root / "h8"))
+    assert out["is_error"] is True
+    assert out["result"].startswith("bad response:")
+
+
+def test_agent_job_http_workdir_check(jobs_root, monkeypatch):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    with pytest.raises(ValueError, match="workdir must be inside"):
+        jobs.agent_job("p", str(jobs_root.parent / "elsewhere"))
+
+
+def test_unknown_backend(jobs_root, monkeypatch):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "carrier-pigeon")
+    with pytest.raises(ValueError, match="unknown worker backend: carrier-pigeon"):
+        jobs.agent_job("p", str(jobs_root / "u1"))
+
+
+def test_backends_info(monkeypatch):
+    monkeypatch.delenv("ELEARN_WORKER_BACKEND", raising=False)
+    monkeypatch.delenv("ELEARN_AGENT_CMD", raising=False)
+    monkeypatch.delenv("ELEARN_WORKER_BASE_URL", raising=False)
+    monkeypatch.delenv("ELEARN_WORKER_MODEL", raising=False)
+    monkeypatch.setenv("ELEARN_WORKER_API_KEY", "top-secret")
+    monkeypatch.setattr(jobs.shutil, "which", lambda cmd: None)
+    info = jobs.backends_info()
+    assert info == {
+        "backend": "command",
+        "command": "elearn-agent",
+        "command_found": False,
+        "http_base_url": None,
+        "http_model": None,
+        "http_key_set": True,
+    }
+    assert "top-secret" not in json.dumps(info)
+
+
+def test_backends_info_env(monkeypatch):
+    monkeypatch.setenv("ELEARN_WORKER_BACKEND", "http")
+    monkeypatch.setenv("ELEARN_AGENT_CMD", "my-agent")
+    monkeypatch.setenv("ELEARN_WORKER_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("ELEARN_WORKER_MODEL", "m")
+    monkeypatch.delenv("ELEARN_WORKER_API_KEY", raising=False)
+    monkeypatch.setattr(jobs.shutil, "which", lambda cmd: "/usr/bin/my-agent")
+    info = jobs.backends_info()
+    assert info["backend"] == "http"
+    assert info["command"] == "my-agent"
+    assert info["command_found"] is True
+    assert info["http_base_url"] == "https://api.example.com"
+    assert info["http_model"] == "m"
+    assert info["http_key_set"] is False

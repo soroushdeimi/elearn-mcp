@@ -181,11 +181,14 @@ def _api_key() -> str:
 
 
 def _open_page(url: str, headless: bool):
-    """Open the login page in the shared profile; returns (page, context, pw)."""
+    """Open the login page in the shared profile; returns (page, context, pw).
+
+    sync_playwright() is a context manager: only its __enter__ exposes .chromium.
+    """
     sync_playwright = _load_playwright()
     pw = sync_playwright()
-    pw.__enter__()
-    context = pw.chromium.launch_persistent_context(str(PROFILE_DIR), headless=headless)
+    browser = pw.__enter__()
+    context = browser.chromium.launch_persistent_context(str(PROFILE_DIR), headless=headless)
     page = context.new_page()
     page.goto(url, timeout=60000)
     return page, context, pw

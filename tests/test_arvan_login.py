@@ -534,6 +534,33 @@ def test_manual_mode_is_headed_and_needs_no_api_key(monkeypatch, capsys):
     assert calls["solve"] == []
 
 
+def test_manual_hint_is_printed_before_the_wait_starts(monkeypatch):
+    """A person reads the hint while the window is open, not after the timeout."""
+    pw, calls = fake_playwright(cookies=[])
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    # the first wait burns the whole budget, so anything printed after it is late
+    clock = [0.0]
+    monkeypatch.setattr(login.time, "monotonic", lambda: clock[0])
+
+    def fake_sleep(seconds):
+        clock[0] += 1000.0
+
+    monkeypatch.setattr(login.time, "sleep", fake_sleep)
+    printed = []
+    real_print = print
+
+    def spy(*args, **kw):
+        printed.append((str(args[0]) if args else "", clock[0]))
+        real_print(*args, **kw)
+
+    monkeypatch.setattr("builtins.print", spy)
+    with pytest.raises(login.CaptchaTimeout):
+        login.open_and_collect_manual(LOGIN_URL)
+    assert printed and "solve the captcha" in printed[0][0].lower()
+    assert printed[0][1] == 0.0  # printed before any waiting had started
+
+
 def test_main_reports_timeout_error(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(login, "COOKIE_FILE", tmp_path / "arvan_cookies")
     monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)

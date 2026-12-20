@@ -240,7 +240,8 @@ def open_and_collect_manual(url: str = LOGIN_URL) -> list[dict]:
     page, context, pw = _open_page(url, headless=False)
     try:
         page.wait_for_selector("iframe[src*='hcaptcha']", timeout=HCAPTCHA_WAIT_MS)
-        print(MANUAL_HINT)
+        # stdout is block-buffered when piped, so flush or the hint arrives after the timeout
+        print(MANUAL_HINT, flush=True)
         cookies = wait_for_cookie(lambda: context.cookies(), timeout=MANUAL_TIMEOUT_S)
     finally:
         context.close()

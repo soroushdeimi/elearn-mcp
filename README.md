@@ -46,6 +46,19 @@ On these courses saving counts as "submitted for grading" (no draft mode).
 text is normalised (letter forms, word breaks, reversed digits). Parentheses around Latin text on
 its own line can still come out swapped.
 
+## When Arvan shows a captcha
+ArvanCloud put an hCaptcha in front of the site; plain HTTP clients get the challenge page.
+```sh
+uv sync --extra browser && uv run playwright install chromium
+ELEARN_2CAPTCHA_KEY=<key> uv run elearn-arvan-login
+```
+The script opens a headless browser, solves the captcha through the 2captcha API
+(`ELEARN_2CAPTCHA_KEY`), and writes only the `__arcs*` cookies to
+`~/.config/elearn-mcp/arvan_cookies` (mode 600, with a `# expires=` line). The MCP tools read
+them from there or from `$ELEARN_ARVAN_COOKIES`. If the stored `__arcsrcc` is still fresh the
+script opens no browser. `sso.fetch` and the Moodle client raise the same hint instead of
+opening a browser themselves.
+
 ## Watcher
 ```sh
 uv run elearn-watch --channels macos,telegram --interval 900   # --once for a single round

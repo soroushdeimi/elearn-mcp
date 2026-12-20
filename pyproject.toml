@@ -20,6 +20,10 @@ elearn-mcp = "elearn_mcp.server:main"
 elearn-watch = "elearn_mcp.watch:main"
 elearn-worker = "elearn_mcp.jobs:worker_main"
 elearn-beat = "elearn_mcp.jobs:beat_main"
+elearn-arvan-login = "elearn_mcp.arvan_login:main"
+
+[project.optional-dependencies]
+browser = ["playwright"]
 
 [dependency-groups]
 dev = [

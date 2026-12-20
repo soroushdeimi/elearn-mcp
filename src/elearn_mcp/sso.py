@@ -38,7 +38,10 @@ class Session:
 
 
 def new_client() -> httpx.Client:
-    return httpx.Client(follow_redirects=True, timeout=30.0, headers={"User-Agent": USER_AGENT})
+    client = httpx.Client(follow_redirects=True, timeout=30.0, headers={"User-Agent": USER_AGENT})
+    for name, value in arvan.browser_cookies().items():
+        client.cookies.set(name, value, domain=".ut.ac.ir", path="/")
+    return client
 
 
 def _rate_limit_delay(resp: httpx.Response) -> float:
@@ -66,6 +69,11 @@ def fetch(client: httpx.Client, method: str, url: str, **kw) -> httpx.Response:
         _sleep(min(_rate_limit_delay(resp), 30) + 0.5)
         retries += 1
         resp = client.request(method, url, **kw)
+    if arvan.is_captcha(resp.text):
+        raise LoginError(
+            "ArvanCloud hCaptcha: run `elearn-arvan-login` to refresh the __arcs* cookies in "
+            f"{arvan.COOKIE_FILE}"
+        )
     if arvan.is_challenge(resp.text):
         for name, value in arvan.solve(resp.text).items():
             client.cookies.set(name, value, domain=".ut.ac.ir", path="/")

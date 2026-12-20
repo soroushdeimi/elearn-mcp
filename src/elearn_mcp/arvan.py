@@ -2,7 +2,11 @@
 
 import importlib.resources
 import json
+import os
 import subprocess
+from pathlib import Path
+
+COOKIE_FILE = Path("~/.config/elearn-mcp/arvan_cookies").expanduser()
 
 
 class ChallengeError(Exception):
@@ -11,6 +15,32 @@ class ChallengeError(Exception):
 
 def is_challenge(html: str) -> bool:
     return "__arcsjs" in html and "hash_v1" in html
+
+
+def is_captcha(html: str) -> bool:
+    """The newer ArvanCloud challenge: an hCaptcha a person must pass in a browser."""
+    return "AR_SiteKey" in html and "hcaptcha" in html.lower()
+
+
+def browser_cookies() -> dict[str, str]:
+    """__arcs* cookies the user copied from a browser that already passed the captcha.
+
+    Read from $ELEARN_ARVAN_COOKIES or ~/.config/elearn-mcp/arvan_cookies, as a
+    `name=value; name2=value2` cookie header (or one pair per line).
+    """
+    raw = os.environ.get("ELEARN_ARVAN_COOKIES")
+    if raw is None and COOKIE_FILE.is_file():
+        raw = COOKIE_FILE.read_text()
+    cookies: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        line = line.lstrip("#").strip()
+        if not line:
+            continue
+        for part in line.split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name.startswith("__arcs") and value:
+                cookies[name] = value
+    return cookies
 
 
 def solve(html: str, node: str = "node", timeout: float = 10.0) -> dict[str, str]:

@@ -494,7 +494,9 @@ def test_open_and_collect_solves_captcha_and_collects_arcs_only(monkeypatch):
     assert calls["selector"] == ("iframe[src*='hcaptcha']", {"timeout": login.HCAPTCHA_WAIT_MS})
     assert len(calls["page_evaluate"]) == 1
     expr, token = calls["page_evaluate"][0]
-    assert "execute" in expr and token == "TOKEN"
+    # the page's own cookie write produces __arcsrcc, and the token arrives as an argument
+    assert "AR_Key" in expr and "document.cookie" in expr
+    assert token == "TOKEN"
     assert calls["stopped"] is True and calls["context_closed"] is True
 
 

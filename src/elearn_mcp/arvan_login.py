@@ -195,12 +195,26 @@ def _open_page(url: str, headless: bool):
 
 
 def _hand_token_to_page(page, token: str) -> None:
-    """Re-render the widget with a callback that posts the token; the page sets __arcsrcc."""
+    """Give the page the token the way its own widget does, so ArvanCloud sets __arcsrcc.
+
+    The page's onloadCallback encodes the token and writes AR_Key (= __arcsrcc), then reloads.
+    """
     page.evaluate(
-        """(token) => window.grecaptcha.execute().then((got) => window.grecaptcha.render(
-             document.getElementsByClassName("redirect__captcha")[0],
-             {sitekey: window.AR_SiteKey, theme: "light", callback: window.onloadCallback}))
-           .then(() => window.grecaptcha.reset())""",
+        """(token) => {
+             const target = document.getElementsByClassName("redirect__captcha")[0];
+             const encoded = encodeURIComponent(token);
+             if (encoded.length >= 4096) {
+               const params = new URLSearchParams(window.location.search);
+               params.set(encodeURIComponent(window.AR_Key), encoded);
+               document.cookie = `${window.AR_Key}=fromSearch; Max-Age=${window.AR_Age};` +
+                 ` path=/; Domain=${window.AR_Domain}${window.AR_SameSite}`;
+               window.location.search = params;
+             } else {
+               document.cookie = `${window.AR_Key}=${encoded}; Max-Age=${window.AR_Age};` +
+                 ` path=/; Domain=${window.AR_Domain}${window.AR_SameSite}`;
+               window.location.reload();
+             }
+           }""",
         token,
     )
 

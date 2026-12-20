@@ -375,3 +375,91 @@ def test_collect_skips_a_broken_course(monkeypatch):
     monkeypatch.setattr(watch.course, "contents", contents)
     snap = watch.collect(FakeAccounts(), 0)
     assert list(snap["1001"]["courses"]) == [2]
+
+
+def test_collect_only_fetches_what_the_kinds_need(monkeypatch):
+    calls = []
+
+    class A:
+        def ids(self):
+            return ["12345"]
+
+        def run(self, account, fn):
+            calls.append(account)
+            return fn(None)
+
+    def boom(*args):
+        raise AssertionError("must not be fetched")
+
+    monkeypatch.setattr(watch.moodle, "deadlines", lambda s, since, limit: [deadline(1)])
+    monkeypatch.setattr(watch.info, "grades", boom)
+    monkeypatch.setattr(watch.info, "notifications", boom)
+    monkeypatch.setattr(watch.moodle, "courses", boom)
+    snapshot = watch.collect(A(), NOW, ("new_assignment", "due_soon"))
+    assert snapshot["12345"] == {
+        "deadlines": [deadline(1)],
+        "grades": [],
+        "notifications": [],
+        "courses": {},
+    }
+    assert calls == ["12345"]
+
+
+def test_run_once_sends_only_selected_kinds_and_uses_due_window(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    first = {"12345": snap(deadlines=[deadline(1, due=NOW + 200000)], grades=[grade()])}
+    second = {
+        "12345": snap(
+            deadlines=[
+                deadline(1, due=NOW + 200000),
+                deadline(2, name="new", due=NOW + 200000, cmid=2),
+                deadline(3, name="soon", due=NOW + 22 * 3600, cmid=3),
+                deadline(4, name="later", due=NOW + int(23.5 * 3600), cmid=4),
+            ],
+            grades=[grade(grade="20.00")],
+            notifications=[notification(9)],
+        )
+    }
+    picked = ("new_assignment", "due_soon")
+    window = 23 * 3600
+    snapshots = iter([first, second])
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: next(snapshots))
+    watch.run_once(
+        FakeAccounts(first),
+        state_path,
+        ["telegram"],
+        now=NOW,
+        send=lambda t, c: None,
+        kinds=picked,
+        due_within_s=window,
+    )
+    events = watch.run_once(
+        FakeAccounts(second),
+        state_path,
+        ["telegram"],
+        now=NOW,
+        send=lambda t, c: None,
+        kinds=picked,
+        due_within_s=window,
+    )
+    got = sorted((e["kind"], e["key"]) for e in events)
+    assert got == [
+        ("due_soon", "due:3"),
+        ("new_assignment", "assign:2"),
+        ("new_assignment", "assign:3"),
+        ("new_assignment", "assign:4"),
+    ]
+
+
+def test_main_rejects_bad_events_and_due_hours(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(
+        "elearn_mcp.accounts.load_credentials", lambda: pytest.fail("must fail before login")
+    )
+    with pytest.raises(SystemExit):
+        watch.main(["--once", "--events", "new_assignment,grades"])
+    with pytest.raises(SystemExit):
+        watch.main(["--once", "--events", " , "])
+    with pytest.raises(SystemExit):
+        watch.main(["--once", "--due-hours", "0"])

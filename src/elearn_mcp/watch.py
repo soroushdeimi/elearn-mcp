@@ -14,14 +14,23 @@ from elearn_mcp import course, info, moodle, notify
 STATE_PATH = pathlib.Path(os.environ.get("HOME", "~")) / ".local/state/elearn-mcp/state.json"
 
 
-def collect(accounts, now: int, due_within_s: int = 86400) -> dict:
+KINDS = ("new_assignment", "due_soon", "new_grade", "new_notification", "new_material")
+
+
+def collect(accounts, now: int, kinds=KINDS) -> dict:
     snapshot = {}
     for account in accounts.ids():
         deadlines = accounts.run(account, lambda s: moodle.deadlines(s, now - 86400, 50))
-        grades = accounts.run(account, info.grades)
-        notifications = accounts.run(account, lambda s: info.notifications(s, 20))
+        # skip the requests a disabled kind would need
+        grades = accounts.run(account, info.grades) if "new_grade" in kinds else []
+        notifications = (
+            accounts.run(account, lambda s: info.notifications(s, 20))
+            if "new_notification" in kinds
+            else []
+        )
         courses = {}
-        for c in accounts.run(account, moodle.courses):
+        course_list = accounts.run(account, moodle.courses) if "new_material" in kinds else []
+        for c in course_list:
             try:
                 sections = accounts.run(account, lambda s, cid=c["id"]: course.contents(s, cid))
             except (moodle.MoodleError, httpx.HTTPError, KeyError, ValueError) as e:
@@ -170,15 +179,19 @@ def run_once(
     channels: list[str],
     now: int | None = None,
     send=notify.send,
+    kinds=KINDS,
+    due_within_s: int = 86400,
 ) -> list[dict]:
     now = int(time.time()) if now is None else now
     state = _load_state(pathlib.Path(state_path))
-    snapshot = collect(accounts, now)
+    snapshot = collect(accounts, now, kinds)
     multi = len(snapshot) > 1
     events = []
     for account, new in snapshot.items():
         old = state.get(account, {})
-        for event in diff(old, new, now):
+        for event in diff(old, new, now, due_within_s):
+            if event["kind"] not in kinds:
+                continue
             event = dict(event)
             event["account"] = account
             send(message(event, multi), channels)
@@ -201,15 +214,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--channels", default="macos")
     parser.add_argument("--interval", type=int, default=900)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--events", default=",".join(KINDS), help="comma list of event kinds")
+    parser.add_argument("--due-hours", type=float, default=24.0)
     args = parser.parse_args(argv)
     channels = [c.strip() for c in args.channels.split(",") if c.strip()]
+    kinds = tuple(k.strip() for k in args.events.split(",") if k.strip())
+    unknown = sorted(set(kinds) - set(KINDS))
+    if unknown or not kinds:
+        parser.error(f"unknown --events {unknown}; choose from {', '.join(KINDS)}")
+    if args.due_hours <= 0:
+        parser.error(f"--due-hours must be positive, got {args.due_hours}")
+    due_within_s = int(args.due_hours * 3600)
     from elearn_mcp.accounts import Accounts, load_credentials
 
     username, password = load_credentials()
     accounts = Accounts(username, password)
     while True:
         try:
-            run_once(accounts, STATE_PATH, channels)
+            run_once(accounts, STATE_PATH, channels, kinds=kinds, due_within_s=due_within_s)
         except Exception as e:
             print(f"watch round failed: {e}", file=sys.stderr)
         if args.once:

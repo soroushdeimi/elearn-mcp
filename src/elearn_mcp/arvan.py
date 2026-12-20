@@ -8,6 +8,12 @@ from pathlib import Path
 
 COOKIE_FILE = Path("~/.config/elearn-mcp/arvan_cookies").expanduser()
 
+# one hint, used by every caller that can hit the captcha page
+CAPTCHA_HINT = (
+    f"ArvanCloud hCaptcha: run `elearn-arvan-login --manual` (or with ELEARN_2CAPTCHA_KEY) "
+    f"to refresh the __arcs* cookies in {COOKIE_FILE}"
+)
+
 
 class ChallengeError(Exception):
     pass

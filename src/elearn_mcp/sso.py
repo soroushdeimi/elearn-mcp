@@ -70,10 +70,7 @@ def fetch(client: httpx.Client, method: str, url: str, **kw) -> httpx.Response:
         retries += 1
         resp = client.request(method, url, **kw)
     if arvan.is_captcha(resp.text):
-        raise LoginError(
-            "ArvanCloud hCaptcha: run `elearn-arvan-login` to refresh the __arcs* cookies in "
-            f"{arvan.COOKIE_FILE}"
-        )
+        raise LoginError(arvan.CAPTCHA_HINT)
     if arvan.is_challenge(resp.text):
         for name, value in arvan.solve(resp.text).items():
             client.cookies.set(name, value, domain=".ut.ac.ir", path="/")

@@ -169,7 +169,7 @@ def test_wait_for_cookie_times_out_with_message(monkeypatch):
 
     monkeypatch.setattr(login.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(login.time, "sleep", fake_sleep)
-    with pytest.raises(login.TimeoutError, match="180"):
+    with pytest.raises(login.CaptchaTimeout, match="180"):
         wait_for_cookie(lambda: [], timeout=COOKIE_TIMEOUT_S, interval=0.5)
     assert len(slept) == 360
     assert now[0] >= COOKIE_TIMEOUT_S
@@ -211,11 +211,15 @@ def test_wait_for_cookie_can_wait_for_solver(monkeypatch):
 
 
 class _TwoCaptchaHandler(http.server.BaseHTTPRequestHandler):
-    """First POST creates the task; every later POST returns a finished result."""
+    """Speaks the real 2captcha v2 JSON: createTask, then getTaskResult.
+
+    `responses["result"]` is a list, so a test can serve "processing" first and
+    "ready" next; every later result answer repeats the last one.
+    """
 
     responses = {
-        "create": {"status": 1, "request": {"id": "r1"}},
-        "result": {"status": 1, "solution": {"gRecaptchaResponse": "TOK"}},
+        "create": {"errorId": 0, "taskId": "r1"},
+        "result": [{"errorId": 0, "status": "ready", "solution": {"token": "TOK"}}],
     }
 
     def log_message(self, *args):
@@ -223,9 +227,14 @@ class _TwoCaptchaHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.requests.append(body)
-        kind = "result" if body.get("action") == "getTaskResult" else "create"
-        payload = json.dumps(self.server.responses[kind]).encode()
+        self.server.requests.append((self.path, body))
+        if self.path.endswith("createTask"):
+            payload = json.dumps(self.server.responses["create"]).encode()
+        else:
+            answers = self.server.responses["result"]
+            index = min(self.server.result_calls, len(answers) - 1)
+            self.server.result_calls += 1
+            payload = json.dumps(answers[index]).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -236,7 +245,11 @@ class _TwoCaptchaServer(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), _TwoCaptchaHandler)
         self.requests = []
-        self.responses = _TwoCaptchaHandler.responses
+        self.responses = {
+            k: list(v) if isinstance(v, list) else v
+            for k, v in _TwoCaptchaHandler.responses.items()
+        }
+        self.result_calls = 0
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
 
@@ -253,20 +266,47 @@ def server():
     s.shutdown()
 
 
+@pytest.fixture(autouse=True)
+def no_cli_args(monkeypatch):
+    """main() reads sys.argv unless a test passes argv, so the runner's flags stay out."""
+    monkeypatch.setattr(sys, "argv", ["elearn-arvan-login"])
+
+
 def test_solve_captcha_posts_and_polls_two_captcha(server, monkeypatch):
     monkeypatch.setattr(login.time, "sleep", lambda s: None)
     token = login._solve_captcha("SITEKEY", "KEY", base=server.url)
     assert token == "TOK"
-    assert server.requests[0]["clientKey"] == "KEY"
-    assert server.requests[0]["task"]["type"] == "HCaptchaTaskProxyless"
-    assert server.requests[0]["task"]["websiteURL"] == LOGIN_URL
-    assert server.requests[0]["task"]["websiteKey"] == "SITEKEY"
-    assert server.requests[1]["action"] == "getTaskResult"
-    assert server.requests[1]["taskId"] == "r1"
+    assert server.requests[0] == (
+        "/createTask",
+        {
+            "clientKey": "KEY",
+            "task": {
+                "type": "HCaptchaTaskProxyless",
+                "websiteURL": LOGIN_URL,
+                "websiteKey": "SITEKEY",
+            },
+        },
+    )
+    assert server.requests[1] == ("/getTaskResult", {"clientKey": "KEY", "taskId": "r1"})
+
+
+def test_solve_captcha_waits_while_processing(server, monkeypatch):
+    server.responses["result"] = [
+        {"errorId": 0, "status": "processing"},
+        {"errorId": 0, "status": "ready", "solution": {"token": "TOK"}},
+    ]
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    assert login._solve_captcha("SITEKEY", "KEY", base=server.url) == "TOK"
+    assert len(server.requests) == 3
+    assert [path for path, _ in server.requests] == [
+        "/createTask",
+        "/getTaskResult",
+        "/getTaskResult",
+    ]
 
 
 def test_solve_captcha_times_out_with_message(server, monkeypatch):
-    server.responses["result"] = {"status": 0}
+    server.responses["result"] = [{"errorId": 0, "status": "processing"}]
     now = [0.0]
     slept = []
 
@@ -276,15 +316,25 @@ def test_solve_captcha_times_out_with_message(server, monkeypatch):
 
     monkeypatch.setattr(login.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(login.time, "sleep", fake_sleep)
-    with pytest.raises(login.TimeoutError, match="2captcha"):
+    with pytest.raises(login.CaptchaTimeout, match="2captcha"):
         login._solve_captcha("SITEKEY", "KEY", base=server.url, timeout=2, interval=0.5)
     assert len(slept) == 4
 
 
-def test_solve_captcha_raises_on_error_status(server, monkeypatch):
-    server.responses["create"] = {"status": 0, "request": {"id": "r1", "errorName": "ERROR_KEY"}}
+def test_solve_captcha_raises_on_create_error(server, monkeypatch):
+    server.responses["create"] = {"errorId": 1, "errorCode": 112, "errorDescription": "ERROR_KEY"}
     monkeypatch.setattr(login.time, "sleep", lambda s: None)
     with pytest.raises(login.LoginSetupError, match="ERROR_KEY"):
+        login._solve_captcha("SITEKEY", "KEY", base=server.url)
+
+
+def test_solve_captcha_raises_on_result_error(server, monkeypatch):
+    server.responses["result"] = [
+        {"errorId": 0, "status": "processing"},
+        {"errorId": 1, "errorCode": 8, "errorDescription": "ERROR_CAPTCHA_UNSOLVABLE"},
+    ]
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    with pytest.raises(login.LoginSetupError, match="ERROR_CAPTCHA_UNSOLVABLE"):
         login._solve_captcha("SITEKEY", "KEY", base=server.url)
 
 
@@ -361,76 +411,125 @@ def test_missing_api_key_raises_clear_message(monkeypatch):
         login.open_and_collect(LOGIN_URL)
 
 
-def test_open_and_collect_solves_captcha_and_collects_arcs_only(monkeypatch):
-    calls = {}
-    site_key = None
-    solved = []
+"""Fake Playwright: records the launches, the page calls and the handed-in token."""
 
-    class FakePage:
-        def goto(self, url, **kw):
-            calls["url"] = url
-            calls["timeout"] = kw.get("timeout")
 
-        def evaluate(self, expr):
-            nonlocal site_key
-            if expr == "window.AR_SiteKey":
-                site_key = "SITEKEY"
-                return "SITEKEY"
-            calls["page_evaluate"] = expr
-            return None
+class FakePage:
+    def __init__(self, calls):
+        self._calls = calls
 
-        def wait_for_selector(self, sel, **kw):
-            calls["selector"] = (sel, kw)
-            return self
+    def goto(self, url, **kw):
+        self._calls["url"] = url
+        self._calls["timeout"] = kw.get("timeout")
 
-    class FakeContext:
-        def new_page(self):
-            return FakePage()
+    def evaluate(self, expr, arg=None):
+        if expr == "window.AR_SiteKey":
+            return "SITEKEY"
+        self._calls["page_evaluate"].append((expr, arg))
+        return None
 
-        def close(self):
-            calls["context_closed"] = True
+    def wait_for_selector(self, sel, **kw):
+        self._calls["selector"] = (sel, kw)
+        return self
 
-        def cookies(self):
-            return [
-                {"name": "__arcsrcc", "value": "b2", "expires": 99},
-                {"name": "MoodleSession", "value": "s"},
-            ]
+
+class FakeContext:
+    def __init__(self, calls):
+        self._calls = calls
+
+    def new_page(self):
+        return FakePage(self._calls)
+
+    def close(self):
+        self._calls["context_closed"] = True
+
+    def cookies(self):
+        return self._calls["cookies"]
+
+
+def fake_playwright(**launch):
+    """A sync_playwright stand-in that records launch kwargs and context cookies."""
+    calls = {"launches": [], "cookies": [], "page_evaluate": [], "solve": []}
+    calls.update(launch)
 
     class FakePlaywright:
         def __call__(self):
             return self
 
         def __enter__(self):
-            return types.SimpleNamespace(
-                chromium=types.SimpleNamespace(
-                    launch_persistent_context=lambda user_data_dir, **kw: (
-                        calls.update(user_data_dir=user_data_dir, headless=kw.get("headless")),
-                        FakeContext(),
-                    )[1]
-                )
+            def launch_persistent_context(user_data_dir, **kw):
+                calls["launches"].append((user_data_dir, kw))
+                return FakeContext(calls)
+
+            # sync_playwright().__enter__() is what exposes .chromium
+            self.chromium = types.SimpleNamespace(
+                launch_persistent_context=launch_persistent_context
             )
+            return self
 
         def __exit__(self, *args):
             calls["stopped"] = True
 
-    monkeypatch.setattr(login, "_load_playwright", lambda: FakePlaywright())
+    return FakePlaywright(), calls
+
+
+def test_open_and_collect_solves_captcha_and_collects_arcs_only(monkeypatch):
+    pw, calls = fake_playwright(
+        cookies=[
+            {"name": "__arcsrcc", "value": "b2", "expires": 99},
+            {"name": "MoodleSession", "value": "s"},
+        ]
+    )
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
     monkeypatch.setattr(login.time, "sleep", lambda s: None)
-    monkeypatch.setattr(login, "_solve_captcha", lambda *a, **k: solved.append((a, k)) or "TOKEN")
+    monkeypatch.setattr(
+        login, "_solve_captcha", lambda *a, **k: calls["solve"].append((a, k)) or "TOKEN"
+    )
 
     cookies = login.open_and_collect(LOGIN_URL, api_key="KEY")
-    assert cookies == [
-        {"name": "__arcsrcc", "value": "b2", "expires": 99},
-        {"name": "MoodleSession", "value": "s"},
-    ]
-    assert calls["user_data_dir"] == str(PROFILE_DIR)
-    assert calls["headless"] is True
+    assert cookies == calls["cookies"]
+    assert calls["launches"] == [(str(PROFILE_DIR), {"headless": True})]
     assert calls["url"].endswith("/login/index.php")
-    assert site_key == "SITEKEY"
-    assert solved and solved[0][0] == ("SITEKEY", "KEY")
+    assert calls["solve"] == [(("SITEKEY", "KEY"), {})]
     assert calls["selector"] == ("iframe[src*='hcaptcha']", {"timeout": login.HCAPTCHA_WAIT_MS})
-    assert "hcaptcha.execute" in calls["page_evaluate"]
-    assert calls["stopped"] is True
-    assert calls["context_closed"] is True
+    assert len(calls["page_evaluate"]) == 1
+    expr, token = calls["page_evaluate"][0]
+    assert "execute" in expr and token == "TOKEN"
+    assert calls["stopped"] is True and calls["context_closed"] is True
+
+
+def test_open_and_collect_passes_the_token_as_an_evaluate_argument(monkeypatch):
+    pw, calls = fake_playwright(cookies=[{"name": "__arcsrcc", "value": "b2"}])
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    tricky = "to\"k'en\\x"
+    monkeypatch.setattr(login, "_solve_captcha", lambda *a, **k: tricky)
+
+    login.open_and_collect(LOGIN_URL, api_key="KEY")
+    expr, token = calls["page_evaluate"][0]
+    assert token == tricky  # the token is an argument, never interpolated into the script
+    assert tricky not in expr
+
+
+def test_manual_mode_is_headed_and_needs_no_api_key(monkeypatch, capsys):
+    pw, calls = fake_playwright(cookies=[{"name": "__arcsrcc", "value": "b2"}])
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    monkeypatch.setattr(login.time, "monotonic", lambda: 0.0)
+    monkeypatch.delenv(login.API_KEY_ENV, raising=False)
+
+    def boom(*a, **k):
+        raise AssertionError("2captcha must not be called in manual mode")
+
+    monkeypatch.setattr(login, "_solve_captcha", boom)
+
+    cookies = login.open_and_collect_manual(LOGIN_URL)
+    assert cookies == calls["cookies"]
+    assert calls["launches"] == [(str(PROFILE_DIR), {"headless": False})]
+    assert calls["url"].endswith("/login/index.php")
+    assert "solve the captcha" in capsys.readouterr().out.lower()
+    assert calls["page_evaluate"] == []
+    assert calls["solve"] == []
 
 
 def test_main_reports_timeout_error(tmp_path, monkeypatch, capsys):
@@ -439,7 +538,7 @@ def test_main_reports_timeout_error(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("ELEARN_2CAPTCHA_KEY", "KEY")
 
     def boom(_url, **_kw):
-        raise login.TimeoutError("captcha did not finish in time")
+        raise login.CaptchaTimeout("captcha did not finish in time")
 
     code = login.main(open_browser=boom)
     assert code == 1
@@ -481,3 +580,92 @@ def test_main_writes_file_and_prints_names_and_expiry(tmp_path, monkeypatch, cap
     out = capsys.readouterr().out
     assert "__arcsrcc expires=4321" in out
     assert "b2" not in out and "a1" not in out
+
+
+def test_manual_cli_saves_cookies_without_an_api_key(tmp_path, monkeypatch, capsys):
+    f = tmp_path / "arvan_cookies"
+    monkeypatch.setattr(login, "COOKIE_FILE", f)
+    monkeypatch.setattr(login, "COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
+    monkeypatch.delenv("ELEARN_2CAPTCHA_KEY", raising=False)
+    pw, calls = fake_playwright(cookies=[{"name": "__arcsrcc", "value": "b2", "expires": 4321}])
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    monkeypatch.setattr(login.time, "monotonic", lambda: 0.0)
+
+    code = login.main(argv=["--manual"])
+    assert code == 0
+    assert calls["launches"] == [(str(PROFILE_DIR), {"headless": False})]
+    assert f.read_text() == "# expires=4321\n__arcsrcc=b2\n"
+    assert f.stat().st_mode & 0o777 == 0o600
+    out = capsys.readouterr().out
+    assert "solve the captcha" in out.lower()
+    assert "b2" not in out
+
+
+def test_manual_cli_times_out_with_exit_1(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(login, "COOKIE_FILE", tmp_path / "arvan_cookies")
+    monkeypatch.setattr(login, "COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
+    monkeypatch.delenv("ELEARN_2CAPTCHA_KEY", raising=False)
+    pw, calls = fake_playwright(cookies=[{"name": "__arcsrc", "value": "a1"}])
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    # a frozen clock makes wait_for_cookie poll forever; advance it so the timeout fires
+    ticks = iter([float(i) for i in range(100000)])
+    monkeypatch.setattr(login.time, "monotonic", lambda: next(ticks))
+
+    code = login.main(argv=["--manual"])
+    assert code == 1
+    assert "__arcsrcc" in capsys.readouterr().err
+
+
+def test_missing_key_exits_2_and_mentions_manual(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(login, "COOKIE_FILE", tmp_path / "arvan_cookies")
+    monkeypatch.setattr(login, "COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
+    monkeypatch.delenv("ELEARN_2CAPTCHA_KEY", raising=False)
+
+    code = login.main()
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "--manual" in err and "ELEARN_2CAPTCHA_KEY" in err
+
+
+def test_cli_without_manual_stays_headless(tmp_path, monkeypatch):
+    monkeypatch.setattr(login, "COOKIE_FILE", tmp_path / "arvan_cookies")
+    monkeypatch.setattr(login, "COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
+    monkeypatch.setenv("ELEARN_2CAPTCHA_KEY", "KEY")
+    pw, calls = fake_playwright(
+        cookies=[
+            {"name": "__arcsrcc", "value": "b2", "expires": 4321},
+            {"name": "MoodleSession", "value": "s"},
+        ]
+    )
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        login, "_solve_captcha", lambda *a, **k: calls["solve"].append((a, k)) or "TOKEN"
+    )
+
+    code = login.main()
+    assert code == 0
+    assert calls["launches"] == [(str(PROFILE_DIR), {"headless": True})]
+
+
+def test_no_secret_value_is_ever_printed(tmp_path, monkeypatch, capsys):
+    f = tmp_path / "arvan_cookies"
+    monkeypatch.setattr(login, "COOKIE_FILE", f)
+    monkeypatch.setattr(login, "COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
+    monkeypatch.setenv("ELEARN_2CAPTCHA_KEY", "SECRETKEY")
+    pw, calls = fake_playwright(cookies=[{"name": "__arcsrcc", "value": "b2", "expires": 4321}])
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    monkeypatch.setattr(login, "_solve_captcha", lambda *a, **k: "TOKENTOK")
+
+    assert login.main() == 0
+    out, err = capsys.readouterr()
+    for secret in ("b2", "TOKENTOK", "SECRETKEY"):
+        assert secret not in out + err

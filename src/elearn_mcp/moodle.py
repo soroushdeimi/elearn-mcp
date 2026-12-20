@@ -24,10 +24,7 @@ class SessionExpired(MoodleError):
 def _request(session, method: str, url: str, **kw) -> httpx.Response:
     response = session.client.request(method, url, **kw)
     if arvan.is_captcha(response.text):
-        raise MoodleError(
-            "ArvanCloud hCaptcha: run `elearn-arvan-login` to refresh the __arcs* cookies in "
-            f"{arvan.COOKIE_FILE}"
-        )
+        raise MoodleError(arvan.CAPTCHA_HINT)
     if arvan.is_challenge(response.text):
         # challenge cookie lives 900 s, so any request can hit it
         cookies = arvan.solve(response.text)

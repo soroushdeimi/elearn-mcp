@@ -1,10 +1,12 @@
-"""Refresh the ArvanCloud __arcs* cookies through a headless browser + 2captcha.
+"""Refresh the ArvanCloud __arcs* cookies by passing the hCaptcha in front of the site.
 
-The site shows an hCaptcha to plain HTTP clients. The script opens the login page in
-a Playwright browser, reads the hCaptcha site key, asks 2captcha for the token, fills
-the widget with it, and stores only the resulting __arcs* cookies.
+The site shows an hCaptcha to plain HTTP clients. The script opens the login page in a
+Playwright browser, either lets a person solve the captcha in a headed window (--manual) or
+asks 2captcha for the token, hands it to the page's own widget, and stores only the
+resulting __arcs* cookies.
 """
 
+import argparse
 import json
 import os
 import sys
@@ -18,16 +20,17 @@ from elearn_mcp.arvan import COOKIE_FILE
 PROFILE_DIR = Path("~/.config/elearn-mcp/browser-profile").expanduser()
 COOKIE_DIR = COOKIE_FILE.parent
 LOGIN_URL = "https://elearn.ut.ac.ir/login/index.php"
-HCAPTCHA_URL = "https://2captcha.com"
+HCAPTCHA_URL = "https://api.2captcha.com"
 API_KEY_ENV = "ELEARN_2CAPTCHA_KEY"
 COOKIE_TIMEOUT_S = 180
 HCAPTCHA_WAIT_MS = 120000
 SOLVE_TIMEOUT_S = 120
+MANUAL_TIMEOUT_S = 300
 WATCH_COOKIE = "__arcsrcc"
 _POLL_S = 0.5
 
 
-class TimeoutError(Exception):
+class CaptchaTimeout(Exception):
     pass
 
 
@@ -98,7 +101,7 @@ def wait_for_cookie(
         if any(c["name"] == WATCH_COOKIE for c in cookies):
             return cookies
         if time.monotonic() >= deadline:
-            raise TimeoutError(
+            raise CaptchaTimeout(
                 f"{WATCH_COOKIE} did not appear within {timeout:g} s; pass the captcha"
             )
         time.sleep(interval)
@@ -108,7 +111,11 @@ MISSING_PLAYWRIGHT = (
     "playwright is missing; run `uv sync --extra browser` "
     "and `uv run playwright install chromium` (elearn-mcp[browser])"
 )
-MISSING_API_KEY = f"{API_KEY_ENV} is not set; create a 2captcha.com account and export the key"
+MISSING_API_KEY = (
+    f"{API_KEY_ENV} is not set; create a 2captcha.com account and export the key, "
+    "or pass --manual and solve the captcha in the browser window"
+)
+MANUAL_HINT = "Solve the captcha in the browser window"
 
 
 def _load_playwright():
@@ -120,6 +127,20 @@ def _load_playwright():
     return sync_playwright
 
 
+def _post(url: str, payload: dict) -> dict:
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as resp:
+        return json.loads(resp.read())
+
+
+def _check(data: dict, what: str) -> None:
+    if data.get("errorId") != 0:
+        detail = data.get("errorDescription") or data.get("errorCode") or data
+        raise LoginSetupError(f"2captcha {what} failed: {detail}")
+
+
 def _solve_captcha(
     site_key: str,
     api_key: str,
@@ -127,19 +148,9 @@ def _solve_captcha(
     timeout: float = SOLVE_TIMEOUT_S,
     interval: float = 5.0,
 ) -> str:
-    """Create an hCaptchaTaskProxyless task and poll it until solved."""
-    create_url = f"{base}/in.php"
-    result_url = f"{base}/res.php"
-
-    def post(url: str, payload: dict) -> dict:
-        request = urllib.request.Request(
-            url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(request, timeout=30) as resp:
-            return json.loads(resp.read())
-
-    data = post(
-        create_url,
+    """Create an hCaptchaTaskProxyless task and poll it until solved (API v2)."""
+    data = _post(
+        f"{base}/createTask",
         {
             "clientKey": api_key,
             "task": {
@@ -149,25 +160,17 @@ def _solve_captcha(
             },
         },
     )
-    if data.get("status") != 1:
-        raise LoginSetupError(f"2captcha createTask failed: {data.get('request', data)}")
-    task_id = data["request"]["id"]
+    _check(data, "createTask")
+    task_id = data["taskId"]
     deadline = time.monotonic() + timeout
     while True:
-        data = post(
-            result_url, {"clientKey": api_key, "action": "getTaskResult", "taskId": task_id}
-        )
-        if data.get("status") == 0:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"2captcha did not solve the task within {timeout:g} s")
-            time.sleep(interval)
-            continue
-        if data.get("status") != 1:
-            raise LoginSetupError(f"2captcha getTaskResult failed: {data.get('request', data)}")
-        solution = data["solution"]
-        if isinstance(solution, dict) and "gRecaptchaResponse" in solution:
-            return solution["gRecaptchaResponse"]
-        return solution
+        data = _post(f"{base}/getTaskResult", {"clientKey": api_key, "taskId": task_id})
+        _check(data, "getTaskResult")
+        if data.get("status") == "ready":
+            return data["solution"]["token"]
+        if time.monotonic() >= deadline:
+            raise CaptchaTimeout(f"2captcha did not solve the task within {timeout:g} s")
+        time.sleep(interval)
 
 
 def _api_key() -> str:
@@ -177,23 +180,54 @@ def _api_key() -> str:
     return api_key
 
 
+def _open_page(url: str, headless: bool):
+    """Open the login page in the shared profile; returns (page, context, pw)."""
+    sync_playwright = _load_playwright()
+    pw = sync_playwright()
+    pw.__enter__()
+    context = pw.chromium.launch_persistent_context(str(PROFILE_DIR), headless=headless)
+    page = context.new_page()
+    page.goto(url, timeout=60000)
+    return page, context, pw
+
+
+def _hand_token_to_page(page, token: str) -> None:
+    """Re-render the widget with a callback that posts the token; the page sets __arcsrcc."""
+    page.evaluate(
+        """(token) => window.grecaptcha.execute().then((got) => window.grecaptcha.render(
+             document.getElementsByClassName("redirect__captcha")[0],
+             {sitekey: window.AR_SiteKey, theme: "light", callback: window.onloadCallback}))
+           .then(() => window.grecaptcha.reset())""",
+        token,
+    )
+
+
 def open_and_collect(url: str = LOGIN_URL, api_key: str | None = None) -> list[dict]:
     """Open a headless browser, solve the captcha via 2captcha, return all cookies."""
     api_key = api_key if api_key is not None else _api_key()
-    sync_playwright = _load_playwright()
-    with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(str(PROFILE_DIR), headless=True)
-        try:
-            page = context.new_page()
-            page.goto(url, timeout=60000)
-            site_key = page.evaluate("window.AR_SiteKey")
-            page.wait_for_selector("iframe[src*='hcaptcha']", timeout=HCAPTCHA_WAIT_MS)
-            token = _solve_captcha(site_key, api_key)
-            # hand the token to the page's own widget so ArvanCloud sets __arcsrcc
-            page.evaluate(f"window.hcaptcha.execute('{token}', false)")
-            cookies = wait_for_cookie(lambda: context.cookies())
-        finally:
-            context.close()
+    page, context, pw = _open_page(url, headless=True)
+    try:
+        site_key = page.evaluate("window.AR_SiteKey")
+        page.wait_for_selector("iframe[src*='hcaptcha']", timeout=HCAPTCHA_WAIT_MS)
+        token = _solve_captcha(site_key, api_key)
+        _hand_token_to_page(page, token)
+        cookies = wait_for_cookie(lambda: context.cookies())
+    finally:
+        context.close()
+        pw.__exit__(None, None, None)
+    return cookies
+
+
+def open_and_collect_manual(url: str = LOGIN_URL) -> list[dict]:
+    """Open a headed browser and wait for a person to solve the captcha."""
+    page, context, pw = _open_page(url, headless=False)
+    try:
+        page.wait_for_selector("iframe[src*='hcaptcha']", timeout=HCAPTCHA_WAIT_MS)
+        print(MANUAL_HINT)
+        cookies = wait_for_cookie(lambda: context.cookies(), timeout=MANUAL_TIMEOUT_S)
+    finally:
+        context.close()
+        pw.__exit__(None, None, None)
     return cookies
 
 
@@ -209,17 +243,14 @@ def cookies_still_fresh() -> bool:
     return expiry is not None and expiry > time.time() and WATCH_COOKIE in saved_names(COOKIE_FILE)
 
 
-def main(open_browser: Callable[[str], list[dict]] | None = None) -> int:
-    """Script entry: reuse fresh cookies, otherwise open the browser once."""
-    if cookies_still_fresh():
-        print(f"saved cookies are fresh; names: {', '.join(sorted(saved_names(COOKIE_FILE)))}")
-        return 0
+def run(open_browser: Callable[[str], list[dict]]) -> int:
+    """One browser run: wait for the captcha, save the __arcs* cookies, print their names."""
     try:
-        cookies = (open_browser or open_and_collect)(LOGIN_URL)
+        cookies = open_browser(LOGIN_URL)
     except LoginSetupError as e:
         print(str(e), file=sys.stderr)
         return 2
-    except TimeoutError as e:
+    except CaptchaTimeout as e:
         print(str(e), file=sys.stderr)
         return 1
     kept = split_cookies(cookies)
@@ -232,6 +263,33 @@ def main(open_browser: Callable[[str], list[dict]] | None = None) -> int:
         print(f"{name} expires={by_name[name].get('expires', -1):g}")
     print(f"wrote {len(kept)} cookies to {COOKIE_FILE}")
     return 0
+
+
+def main(
+    open_browser: Callable[[str], list[dict]] | None = None,
+    argv: list[str] | None = None,
+) -> int:
+    """Script entry: reuse fresh cookies, otherwise open the browser once."""
+    parser = argparse.ArgumentParser(
+        prog="elearn-arvan-login",
+        description="Refresh the ArvanCloud __arcs* cookies by passing its hCaptcha.",
+    )
+    parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="open a browser window and let a person solve the captcha (no API key needed)",
+    )
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if cookies_still_fresh():
+        print(f"saved cookies are fresh; names: {', '.join(sorted(saved_names(COOKIE_FILE)))}")
+        return 0
+    if open_browser is not None:
+        return run(open_browser)
+    open_browser = open_and_collect_manual if args.manual else open_and_collect
+    if not args.manual and not os.environ.get(API_KEY_ENV):
+        print(MISSING_API_KEY, file=sys.stderr)
+        return 2
+    return run(open_browser)
 
 
 if __name__ == "__main__":

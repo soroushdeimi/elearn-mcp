@@ -245,6 +245,15 @@ def test_clone_sso_cookies_copies_only_sso_and_arcs():
     assert "MoodleSession" not in clone.cookies
 
 
+def test_clone_sso_cookies_keeps_the_captcha_token_cookie():
+    client = sso.new_client()
+    client.cookies.set("arcaptchac", "tok", domain=".ut.ac.ir", path="/")
+    client.cookies.set("MoodleSession", "m", domain="elearn.ut.ac.ir", path="/")
+    clone = sso.clone_sso_cookies(client)
+    assert clone.cookies["arcaptchac"] == "tok"
+    assert "MoodleSession" not in clone.cookies
+
+
 def test_parse_cfg_missing_raises():
     with pytest.raises(sso.LoginError, match="no M.cfg"):
         sso.parse_cfg("<html><body>no config</body></html>")

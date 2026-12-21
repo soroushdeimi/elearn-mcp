@@ -148,7 +148,10 @@ def _post_picker(client: httpx.Client, page: httpx.Response, student_id: str) ->
 def clone_sso_cookies(client: httpx.Client) -> httpx.Client:
     new = new_client()
     for cookie in client.cookies.jar:
-        if "sso1.ut.ac.ir" in cookie.domain or cookie.name.startswith("__arcs"):
+        keep = "sso1.ut.ac.ir" in cookie.domain or cookie.name.startswith("__arcs")
+        if cookie.name in arvan.WATCH_COOKIE_NAMES:
+            keep = True
+        if keep:
             new.cookies.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path)
     return new
 

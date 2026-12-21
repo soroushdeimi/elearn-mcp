@@ -47,21 +47,23 @@ text is normalised (letter forms, word breaks, reversed digits). Parentheses aro
 its own line can still come out swapped.
 
 ## When Arvan shows a captcha
-ArvanCloud put an hCaptcha in front of the site; plain HTTP clients get the challenge page.
+ArvanCloud put an arcaptcha (image-select) in front of the site; plain HTTP clients get the
+captcha page. The old `__arcsjs` JS challenge is gone from the live site.
 ```sh
 uv sync --extra browser && uv run playwright install chromium
 uv run elearn-arvan-login --manual        # a browser window opens, you solve the captcha
 ```
 `--manual` is the supported path: a headed Chromium window opens, you solve the captcha in it,
-and the script waits up to 300 s for the `__arcsrcc` cookie. It needs no API key. Without
-`--manual` the captcha goes through the 2captcha API instead:
+and the script waits up to 300 s for the `arcaptchac` cookie (the page's `AR_Key`). It needs
+no API key. Without `--manual` the captcha goes through the 2captcha API instead:
 ```sh
 ELEARN_2CAPTCHA_KEY=<key> uv run elearn-arvan-login   # headless; exit 2 and a hint when the key is unset
 ```
-Either way only the `__arcs*` cookies are written to `~/.config/elearn-mcp/arvan_cookies`
-(mode 600, with a `# expires=` line). The MCP tools read them from there or from
-`$ELEARN_ARVAN_COOKIES`. If the stored `__arcsrcc` is still fresh the script opens no browser.
-`sso.fetch` and the Moodle client raise the same hint instead of opening a browser themselves.
+Either way only the captcha cookies (`__arcs*` and `arcaptchac`) are written to
+`~/.config/elearn-mcp/arvan_cookies` (mode 600, with a `# expires=` line). The MCP tools read
+them from there or from `$ELEARN_ARVAN_COOKIES`. If the stored cookie is still fresh the
+script opens no browser. `sso.fetch` and the Moodle client raise the same hint instead of
+opening a browser themselves.
 
 ## Watcher
 ```sh

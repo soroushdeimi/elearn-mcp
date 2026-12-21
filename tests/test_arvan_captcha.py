@@ -48,9 +48,20 @@ def test_browser_cookies_from_file(monkeypatch, tmp_path):
     assert arvan.browser_cookies() == {"__arcsrc": "a1", "__arcsrcc": "b2"}
 
 
+def test_browser_cookies_keeps_the_captcha_token_cookie(monkeypatch):
+    # the live page's widget writes AR_Key (arcaptchac); it must survive the read
+    monkeypatch.setenv("ELEARN_ARVAN_COOKIES", "arcaptchac=tok; MoodleSession=secret")
+    assert arvan.browser_cookies() == {"arcaptchac": "tok"}
+
+
 def test_new_client_carries_browser_cookies(monkeypatch):
     monkeypatch.setenv("ELEARN_ARVAN_COOKIES", "__arcsrcc=b2")
     assert sso.new_client().cookies.get("__arcsrcc") == "b2"
+
+
+def test_new_client_carries_the_captcha_token_cookie(monkeypatch):
+    monkeypatch.setenv("ELEARN_ARVAN_COOKIES", "arcaptchac=tok")
+    assert sso.new_client().cookies.get("arcaptchac") == "tok"
 
 
 def _captcha_client():

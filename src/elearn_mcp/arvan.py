@@ -42,7 +42,8 @@ def cookie_lines(raw: str) -> dict[str, str]:
             continue
         for part in line.split(";"):
             name, sep, value = part.strip().partition("=")
-            if sep and name.startswith("__arcs") and value:
+            # keep the challenge cookies and the captcha token the page's widget writes
+            if sep and value and (name.startswith("__arcs") or name in WATCH_COOKIE_NAMES):
                 cookies[name] = value
     return cookies
 

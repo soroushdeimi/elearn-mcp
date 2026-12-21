@@ -10,7 +10,7 @@ COOKIE_FILE = Path("~/.config/elearn-mcp/arvan_cookies").expanduser()
 
 # one hint, used by every caller that can hit the captcha page
 CAPTCHA_HINT = (
-    f"ArvanCloud hCaptcha: run `elearn-arvan-login --manual` (or with ELEARN_2CAPTCHA_KEY) "
+    f"ArvanCloud captcha: run `elearn-arvan-login --manual` (or with ELEARN_2CAPTCHA_KEY) "
     f"to refresh the __arcs* cookies in {COOKIE_FILE}"
 )
 
@@ -24,8 +24,9 @@ def is_challenge(html: str) -> bool:
 
 
 def is_captcha(html: str) -> bool:
-    """The newer ArvanCloud challenge: an hCaptcha a person must pass in a browser."""
-    return "AR_SiteKey" in html and "hcaptcha" in html.lower()
+    """The newer ArvanCloud challenge: a captcha a person must pass in a browser."""
+    lowered = html.lower()
+    return "AR_SiteKey" in html and ("hcaptcha" in lowered or "arcaptcha" in lowered)
 
 
 def browser_cookies() -> dict[str, str]:

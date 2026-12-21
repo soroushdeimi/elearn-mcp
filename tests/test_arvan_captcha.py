@@ -1,17 +1,38 @@
+import types
+
 import httpx
 import pytest
 
-from elearn_mcp import arvan, sso
+from elearn_mcp import arvan, moodle, sso
 
 CAPTCHA_HTML = (
     "<script>window.AR_SiteKey = 'k';</script>"
     "<script src='/cdn-cgi/assets/js/hcaptcha.js'></script>"
+)
+ARCAPTCHA_HTML = (
+    "<div id='redirect__captcha'></div>"
+    "<script>window.AR_SiteKey = 'f3cc2p1he2';</script>"
+    "<script>window.AR_Key = 'arcaptchac';</script>"
+    "<script src='/cdn-cgi/assets/js/arcaptcha.js'></script>"
 )
 
 
 def test_is_captcha_detects_hcaptcha_page():
     assert arvan.is_captcha(CAPTCHA_HTML) is True
     assert arvan.is_captcha("<html>M.cfg = {}</html>") is False
+
+
+def test_is_captcha_detects_live_arcaptcha_page():
+    assert arvan.is_captcha(ARCAPTCHA_HTML) is True
+    assert "hcaptcha" not in ARCAPTCHA_HTML.lower()
+
+
+def test_moodle_raises_the_hint_on_the_arcaptcha_page():
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, text=ARCAPTCHA_HTML))
+    client = httpx.Client(transport=transport)
+    session = types.SimpleNamespace(client=client, sesskey="S")
+    with pytest.raises(moodle.MoodleError, match="elearn-arvan-login"):
+        moodle._request(session, "POST", "https://elearn.ut.ac.ir/x")
 
 
 def test_browser_cookies_from_env_keeps_only_arcs(monkeypatch):
@@ -38,7 +59,7 @@ def _captcha_client():
 
 
 def test_fetch_raises_clear_error_on_captcha():
-    with pytest.raises(sso.LoginError, match="hCaptcha"):
+    with pytest.raises(sso.LoginError, match="ArvanCloud captcha"):
         sso.fetch(_captcha_client(), "GET", "https://elearn.ut.ac.ir/login/index.php")
 
 

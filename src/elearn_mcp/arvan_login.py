@@ -1,6 +1,6 @@
-"""Refresh the ArvanCloud __arcs* cookies by passing the hCaptcha in front of the site.
+"""Refresh the ArvanCloud __arcs* cookies by passing its captcha in front of the site.
 
-The site shows an hCaptcha to plain HTTP clients. The script opens the login page in a
+The site shows a captcha to plain HTTP clients. The script opens the login page in a
 Playwright browser, either lets a person solve the captcha in a headed window (--manual) or
 asks 2captcha for the token, hands it to the page's own widget, and stores only the
 resulting __arcs* cookies.
@@ -26,7 +26,8 @@ COOKIE_TIMEOUT_S = 180
 HCAPTCHA_WAIT_MS = 120000
 SOLVE_TIMEOUT_S = 120
 MANUAL_TIMEOUT_S = 300
-WATCH_COOKIE = "__arcsrcc"
+# the cookie names the challenge page's widget may write (window.AR_Key on the page)
+WATCH_COOKIE_NAMES = ("arcaptchac", "__arcsrcc")
 _POLL_S = 0.5
 
 
@@ -39,8 +40,12 @@ class LoginSetupError(Exception):
 
 
 def split_cookies(cookies: list[dict]) -> dict[str, str]:
-    """Keep only __arcs* cookies from a Playwright cookie list."""
-    return {c["name"]: c["value"] for c in cookies if c["name"].startswith("__arcs") and c["value"]}
+    """Keep only the captcha cookies (__arcs* or the AR_Key name) from a Playwright list."""
+    return {
+        c["name"]: c["value"]
+        for c in cookies
+        if c["value"] and (c["name"].startswith("__arcs") or c["name"] in WATCH_COOKIE_NAMES)
+    }
 
 
 def serialise(cookies: dict[str, str], expires: int) -> str:
@@ -93,16 +98,17 @@ def wait_for_cookie(
     provider: Callable[[], list[dict]],
     timeout: float = COOKIE_TIMEOUT_S,
     interval: float = _POLL_S,
+    names: tuple[str, ...] = WATCH_COOKIE_NAMES,
 ) -> list[dict]:
-    """Poll `provider` until WATCH_COOKIE exists; return that cookie list."""
+    """Poll `provider` until one of `names` exists; return that cookie list."""
     deadline = time.monotonic() + timeout
     while True:
         cookies = provider()
-        if any(c["name"] == WATCH_COOKIE for c in cookies):
+        if any(c["name"] in names for c in cookies):
             return cookies
         if time.monotonic() >= deadline:
             raise CaptchaTimeout(
-                f"{WATCH_COOKIE} did not appear within {timeout:g} s; pass the captcha"
+                f"{'/'.join(names)} did not appear within {timeout:g} s; pass the captcha"
             )
         time.sleep(interval)
 
@@ -195,9 +201,10 @@ def _open_page(url: str, headless: bool):
 
 
 def _hand_token_to_page(page, token: str) -> None:
-    """Give the page the token the way its own widget does, so ArvanCloud sets __arcsrcc.
+    """Give the page the token the way its own widget does, so ArvanCloud sets AR_Key.
 
-    The page's onloadCallback encodes the token and writes AR_Key (= __arcsrcc), then reloads.
+    The page's arcaptcha callback encodes the token and writes window.AR_Key (arcaptchac on
+    the live page), then reloads.
     """
     page.evaluate(
         """(token) => {
@@ -225,7 +232,7 @@ def open_and_collect(url: str = LOGIN_URL, api_key: str | None = None) -> list[d
     page, context, pw = _open_page(url, headless=True)
     try:
         site_key = page.evaluate("window.AR_SiteKey")
-        page.wait_for_selector("iframe[src*='hcaptcha']", timeout=HCAPTCHA_WAIT_MS)
+        page.wait_for_selector("#arc-checkbox", timeout=HCAPTCHA_WAIT_MS)
         token = _solve_captcha(site_key, api_key)
         _hand_token_to_page(page, token)
         cookies = wait_for_cookie(lambda: context.cookies())
@@ -239,10 +246,19 @@ def open_and_collect_manual(url: str = LOGIN_URL) -> list[dict]:
     """Open a headed browser and wait for a person to solve the captcha."""
     page, context, pw = _open_page(url, headless=False)
     try:
-        page.wait_for_selector("iframe[src*='hcaptcha']", timeout=HCAPTCHA_WAIT_MS)
+        # the widget's cookie name is dynamic (window.AR_Key); when the page reports one,
+        # watch it too, but keep the known names so either cookie still ends the wait
+        names = WATCH_COOKIE_NAMES
+        try:
+            ar_key = page.evaluate("window.AR_Key")
+        except Exception:
+            ar_key = None
+        if isinstance(ar_key, str) and ar_key and ar_key not in names:
+            names = (ar_key,) + names
+        page.wait_for_selector("#arc-checkbox", timeout=HCAPTCHA_WAIT_MS)
         # stdout is block-buffered when piped, so flush or the hint arrives after the timeout
         print(MANUAL_HINT, flush=True)
-        cookies = wait_for_cookie(lambda: context.cookies(), timeout=MANUAL_TIMEOUT_S)
+        cookies = wait_for_cookie(lambda: context.cookies(), timeout=MANUAL_TIMEOUT_S, names=names)
     finally:
         context.close()
         pw.__exit__(None, None, None)
@@ -250,19 +266,21 @@ def open_and_collect_manual(url: str = LOGIN_URL) -> list[dict]:
 
 
 def _cookie_expiry(cookies: list[dict]) -> int:
-    """Newest expiry among the __arcs* cookies; -1 means a session cookie (no expiry)."""
-    expiries = [c.get("expires", -1) for c in cookies if c["name"].startswith("__arcs")]
+    """Newest expiry among the captcha cookies; -1 means a session cookie (no expiry)."""
+    expiries = [c.get("expires", -1) for c in cookies if c["name"] in split_cookies(cookies)]
     return max(expiries, default=-1)
 
 
 def cookies_still_fresh() -> bool:
-    """True when the saved __arcsrcc has not expired, so no browser is needed."""
+    """True when a saved captcha cookie has not expired, so no browser is needed."""
     expiry = read_saved_expiry(COOKIE_FILE)
-    return expiry is not None and expiry > time.time() and WATCH_COOKIE in saved_names(COOKIE_FILE)
+    if expiry is None or expiry <= time.time():
+        return False
+    return any(name in saved_names(COOKIE_FILE) for name in WATCH_COOKIE_NAMES)
 
 
 def run(open_browser: Callable[[str], list[dict]]) -> int:
-    """One browser run: wait for the captcha, save the __arcs* cookies, print their names."""
+    """One browser run: wait for the captcha, save the captcha cookies, print their names."""
     try:
         cookies = open_browser(LOGIN_URL)
     except LoginSetupError as e:
@@ -272,8 +290,8 @@ def run(open_browser: Callable[[str], list[dict]]) -> int:
         print(str(e), file=sys.stderr)
         return 1
     kept = split_cookies(cookies)
-    if WATCH_COOKIE not in kept:
-        print(f"no {WATCH_COOKIE} cookie after the browser run", file=sys.stderr)
+    if not any(name in kept for name in WATCH_COOKIE_NAMES):
+        print(f"no {WATCH_COOKIE_NAMES[0]} cookie after the browser run", file=sys.stderr)
         return 1
     write_cookie_file(kept, _cookie_expiry(cookies))
     by_name = {c["name"]: c for c in cookies}
@@ -290,7 +308,7 @@ def main(
     """Script entry: reuse fresh cookies, otherwise open the browser once."""
     parser = argparse.ArgumentParser(
         prog="elearn-arvan-login",
-        description="Refresh the ArvanCloud __arcs* cookies by passing its hCaptcha.",
+        description="Refresh the ArvanCloud __arcs* cookies by passing its captcha.",
     )
     parser.add_argument(
         "--manual",

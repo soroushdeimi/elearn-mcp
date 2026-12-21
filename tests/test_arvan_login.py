@@ -425,6 +425,8 @@ class FakePage:
     def evaluate(self, expr, arg=None):
         if expr == "window.AR_SiteKey":
             return "SITEKEY"
+        if expr == "window.AR_Key":
+            return self._calls.get("ar_key", "arcaptchac")
         self._calls["page_evaluate"].append((expr, arg))
         return None
 
@@ -491,7 +493,7 @@ def test_open_and_collect_solves_captcha_and_collects_arcs_only(monkeypatch):
     assert calls["launches"] == [(str(PROFILE_DIR), {"headless": True})]
     assert calls["url"].endswith("/login/index.php")
     assert calls["solve"] == [(("SITEKEY", "KEY"), {})]
-    assert calls["selector"] == ("iframe[src*='hcaptcha']", {"timeout": login.HCAPTCHA_WAIT_MS})
+    assert calls["selector"] == ("#arc-checkbox", {"timeout": login.HCAPTCHA_WAIT_MS})
     assert len(calls["page_evaluate"]) == 1
     expr, token = calls["page_evaluate"][0]
     # the page's own cookie write produces __arcsrcc, and the token arrives as an argument
@@ -630,6 +632,62 @@ def test_manual_cli_saves_cookies_without_an_api_key(tmp_path, monkeypatch, caps
     out = capsys.readouterr().out
     assert "solve the captcha" in out.lower()
     assert "b2" not in out
+
+
+def test_manual_cli_saves_the_arcaptchac_cookie_the_page_writes(tmp_path, monkeypatch):
+    f = tmp_path / "arvan_cookies"
+    monkeypatch.setattr(login, "COOKIE_FILE", f)
+    monkeypatch.setattr(login, "COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
+    monkeypatch.delenv("ELEARN_2CAPTCHA_KEY", raising=False)
+    pw, calls = fake_playwright(
+        ar_key="arcaptchac",
+        cookies=[{"name": "arcaptchac", "value": "b2", "expires": 4321}],
+    )
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    monkeypatch.setattr(login.time, "monotonic", lambda: 0.0)
+
+    code = login.main(argv=["--manual"])
+    assert code == 0
+    assert f.read_text() == "# expires=4321\narcaptchac=b2\n"
+    assert f.stat().st_mode & 0o777 == 0o600
+
+
+def test_manual_wait_accepts_the_pages_own_ar_key_cookie_name(monkeypatch):
+    pw, calls = fake_playwright(ar_key="mykey", cookies=[{"name": "mykey", "value": "v"}])
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    monkeypatch.setattr(login.time, "monotonic", lambda: 0.0)
+
+    cookies = login.open_and_collect_manual(LOGIN_URL)
+    assert cookies == calls["cookies"]  # no timeout: the page's AR_Key cookie was accepted
+
+
+def test_manual_wait_falls_back_to_known_names_without_an_ar_key(monkeypatch):
+    pw, calls = fake_playwright(
+        ar_key="",  # page not up / variable missing
+        cookies=[{"name": "arcaptchac", "value": "v"}],
+    )
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    monkeypatch.setattr(login.time, "monotonic", lambda: 0.0)
+
+    cookies = login.open_and_collect_manual(LOGIN_URL)
+    assert cookies == calls["cookies"]
+
+
+def test_manual_wait_ignores_a_cookie_outside_the_known_names(monkeypatch):
+    pw, calls = fake_playwright(
+        ar_key="arcaptchac", cookies=[{"name": "MoodleSession", "value": "s"}]
+    )
+    monkeypatch.setattr(login, "_load_playwright", lambda: pw)
+    monkeypatch.setattr(login.time, "sleep", lambda s: None)
+    ticks = iter([float(i) for i in range(100000)])
+    monkeypatch.setattr(login.time, "monotonic", lambda: next(ticks))
+
+    with pytest.raises(login.CaptchaTimeout):
+        login.open_and_collect_manual(LOGIN_URL)
 
 
 def test_manual_cli_times_out_with_exit_1(tmp_path, monkeypatch, capsys):

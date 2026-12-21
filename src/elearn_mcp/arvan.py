@@ -4,9 +4,13 @@ import importlib.resources
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 COOKIE_FILE = Path("~/.config/elearn-mcp/arvan_cookies").expanduser()
+
+# cookie names the captcha page's widget may write (window.AR_Key on the page)
+WATCH_COOKIE_NAMES = ("arcaptchac", "__arcsrcc")
 
 # one hint, used by every caller that can hit the captcha page
 CAPTCHA_HINT = (
@@ -29,15 +33,8 @@ def is_captcha(html: str) -> bool:
     return "AR_SiteKey" in html and ("hcaptcha" in lowered or "arcaptcha" in lowered)
 
 
-def browser_cookies() -> dict[str, str]:
-    """__arcs* cookies the user copied from a browser that already passed the captcha.
-
-    Read from $ELEARN_ARVAN_COOKIES or ~/.config/elearn-mcp/arvan_cookies, as a
-    `name=value; name2=value2` cookie header (or one pair per line).
-    """
-    raw = os.environ.get("ELEARN_ARVAN_COOKIES")
-    if raw is None and COOKIE_FILE.is_file():
-        raw = COOKIE_FILE.read_text()
+def cookie_lines(raw: str) -> dict[str, str]:
+    """Parse `name=value; name2=value2` or one pair per line; comment lines ignored."""
     cookies: dict[str, str] = {}
     for line in (raw or "").splitlines():
         line = line.lstrip("#").strip()
@@ -48,6 +45,55 @@ def browser_cookies() -> dict[str, str]:
             if sep and name.startswith("__arcs") and value:
                 cookies[name] = value
     return cookies
+
+
+def expiry_from_file(path: Path) -> int | None:
+    """The newest `# expires=<unix>` value in a cookie file, or None."""
+    if not path.is_file():
+        return None
+    newest: int | None = None
+    for line in path.read_text().splitlines():
+        line = line.lstrip("#").strip()
+        if line.startswith("expires="):
+            try:
+                value = int(line.partition("=")[2])
+            except ValueError:
+                continue
+            if newest is None or value > newest:
+                newest = value
+    return newest
+
+
+def cookie_names(path: Path) -> list[str]:
+    """Cookie names stored in a cookie file (comment lines ignored)."""
+    if not path.is_file():
+        return []
+    names = []
+    for line in path.read_text().splitlines():
+        line = line.lstrip("#").strip()
+        if line and "=" in line and not line.startswith("expires="):
+            names.append(line.split("=", 1)[0].strip())
+    return names
+
+
+def cookies_still_fresh() -> bool:
+    """True when a saved captcha cookie has not expired, so no browser is needed."""
+    expiry = expiry_from_file(COOKIE_FILE)
+    if expiry is None or expiry <= time.time():
+        return False
+    return any(name in cookie_names(COOKIE_FILE) for name in WATCH_COOKIE_NAMES)
+
+
+def browser_cookies() -> dict[str, str]:
+    """__arcs* cookies the user copied from a browser that already passed the captcha.
+
+    Read from $ELEARN_ARVAN_COOKIES or ~/.config/elearn-mcp/arvan_cookies, as a
+    `name=value; name2=value2` cookie header (or one pair per line).
+    """
+    raw = os.environ.get("ELEARN_ARVAN_COOKIES")
+    if raw is None and COOKIE_FILE.is_file():
+        raw = COOKIE_FILE.read_text()
+    return cookie_lines(raw)
 
 
 def solve(html: str, node: str = "node", timeout: float = 10.0) -> dict[str, str]:

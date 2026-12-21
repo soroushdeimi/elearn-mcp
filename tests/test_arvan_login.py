@@ -13,11 +13,11 @@ import pytest
 
 import elearn_mcp.arvan_login as login
 from elearn_mcp import arvan, moodle, sso
+from elearn_mcp.arvan import expiry_from_file
 from elearn_mcp.arvan_login import (
     COOKIE_TIMEOUT_S,
     LOGIN_URL,
     PROFILE_DIR,
-    parse_expiry,
     read_saved_expiry,
     serialise,
     split_cookies,
@@ -29,6 +29,7 @@ def fresh_cookie_file(tmp_path, monkeypatch):
     f = tmp_path / "arvan_cookies"
     f.write_text("# expires=9999999999\n__arcsrcc=b2; __arcsrc=a1\n")
     monkeypatch.setattr(login, "COOKIE_FILE", f)
+    monkeypatch.setattr(arvan, "COOKIE_FILE", f)
     monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
     return f
 
@@ -59,17 +60,24 @@ def test_serialise_keeps_empty_and_punctuation_values():
     assert "__arcsrc=" in text
 
 
-def test_parse_expiry_reads_unix_int_and_ignores_junk():
-    assert parse_expiry("# expires=1795469160\n__arcsrcc=b2\n") == 1795469160
-    assert parse_expiry("expires=12345\n__arcsrcc=b2\n") == 12345
-    assert parse_expiry("# expires=abc\n__arcsrcc=b2\n") is None
-    assert parse_expiry("__arcsrcc=b2\n") is None
-    assert parse_expiry("") is None
+def test_expiry_from_file_reads_unix_int_and_ignores_junk(tmp_path):
+    def write(text):
+        f = tmp_path / "c"
+        f.write_text(text)
+        return f
+
+    assert expiry_from_file(write("# expires=1795469160\n__arcsrcc=b2\n")) == 1795469160
+    assert expiry_from_file(write("expires=12345\n__arcsrcc=b2\n")) == 12345
+    assert expiry_from_file(write("# expires=abc\n__arcsrcc=b2\n")) is None
+    assert expiry_from_file(write("__arcsrcc=b2\n")) is None
+    assert expiry_from_file(write("")) is None
+    assert expiry_from_file(tmp_path / "missing") is None
 
 
-def test_parse_expiry_prefers_the_newest_of_several_lines():
-    text = "# expires=100\n__arcsrcc=b2\n# expires=200\n__arcsrcc=b3\n"
-    assert parse_expiry(text) == 200
+def test_expiry_from_file_prefers_the_newest_of_several_lines(tmp_path):
+    f = tmp_path / "c"
+    f.write_text("# expires=100\n__arcsrcc=b2\n# expires=200\n__arcsrcc=b3\n")
+    assert expiry_from_file(f) == 200
 
 
 def test_saved_expiry_fresh_does_not_trigger_login(tmp_path, monkeypatch, capsys):

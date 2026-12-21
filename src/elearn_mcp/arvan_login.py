@@ -15,7 +15,13 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from elearn_mcp.arvan import COOKIE_FILE
+from elearn_mcp.arvan import (
+    COOKIE_FILE,
+    WATCH_COOKIE_NAMES,
+    cookie_names,
+    cookies_still_fresh,
+    expiry_from_file,
+)
 
 PROFILE_DIR = Path("~/.config/elearn-mcp/browser-profile").expanduser()
 COOKIE_DIR = COOKIE_FILE.parent
@@ -26,8 +32,6 @@ COOKIE_TIMEOUT_S = 180
 HCAPTCHA_WAIT_MS = 120000
 SOLVE_TIMEOUT_S = 120
 MANUAL_TIMEOUT_S = 300
-# the cookie names the challenge page's widget may write (window.AR_Key on the page)
-WATCH_COOKIE_NAMES = ("arcaptchac", "__arcsrcc")
 _POLL_S = 0.5
 
 
@@ -54,37 +58,12 @@ def serialise(cookies: dict[str, str], expires: int) -> str:
     return f"# expires={expires}\n{pairs}\n"
 
 
-def parse_expiry(text: str) -> int | None:
-    """The newest `# expires=<unix>` value in the file, or None."""
-    newest: int | None = None
-    for line in text.splitlines():
-        line = line.lstrip("#").strip()
-        if line.startswith("expires="):
-            try:
-                value = int(line.partition("=")[2])
-            except ValueError:
-                continue
-            if newest is None or value > newest:
-                newest = value
-    return newest
-
-
 def read_saved_expiry(path: Path) -> int | None:
-    if not path.is_file():
-        return None
-    return parse_expiry(path.read_text())
+    return expiry_from_file(path)
 
 
 def saved_names(path: Path) -> list[str]:
-    """Cookie names stored in the file (comment lines ignored)."""
-    if not path.is_file():
-        return []
-    names = []
-    for line in path.read_text().splitlines():
-        line = line.lstrip("#").strip()
-        if line and "=" in line and not line.startswith("expires="):
-            names.append(line.split("=", 1)[0].strip())
-    return names
+    return cookie_names(path)
 
 
 def write_cookie_file(cookies: dict[str, str], expires: int) -> None:
@@ -269,14 +248,6 @@ def _cookie_expiry(cookies: list[dict]) -> int:
     """Newest expiry among the captcha cookies; -1 means a session cookie (no expiry)."""
     expiries = [c.get("expires", -1) for c in cookies if c["name"] in split_cookies(cookies)]
     return max(expiries, default=-1)
-
-
-def cookies_still_fresh() -> bool:
-    """True when a saved captcha cookie has not expired, so no browser is needed."""
-    expiry = read_saved_expiry(COOKIE_FILE)
-    if expiry is None or expiry <= time.time():
-        return False
-    return any(name in saved_names(COOKIE_FILE) for name in WATCH_COOKIE_NAMES)
 
 
 def run(open_browser: Callable[[str], list[dict]]) -> int:

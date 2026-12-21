@@ -621,6 +621,24 @@ def test_main_writes_file_and_prints_names_and_expiry(tmp_path, monkeypatch, cap
     assert "b2" not in out and "a1" not in out
 
 
+def test_float_expiry_is_written_as_an_int(tmp_path, monkeypatch):
+    # Playwright reports expires as a float; the file must hold an int so the
+    # freshness gate (which parses ints) can read it back.
+    f = tmp_path / "arvan_cookies"
+    monkeypatch.setattr(login, "COOKIE_FILE", f)
+    monkeypatch.setattr(login, "COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("ELEARN_ARVAN_COOKIES", raising=False)
+    monkeypatch.setenv("ELEARN_2CAPTCHA_KEY", "KEY")
+    code = login.main(
+        open_browser=lambda _url, **_kw: [
+            {"name": "arcaptchac", "value": "tok", "expires": 1797882913.702561},
+        ]
+    )
+    assert code == 0
+    assert f.read_text().splitlines()[0] == "# expires=1797882913"
+    assert arvan.expiry_from_file(f) == 1797882913
+
+
 def test_manual_cli_saves_cookies_without_an_api_key(tmp_path, monkeypatch, capsys):
     f = tmp_path / "arvan_cookies"
     monkeypatch.setattr(login, "COOKIE_FILE", f)

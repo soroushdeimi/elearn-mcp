@@ -245,8 +245,12 @@ def open_and_collect_manual(url: str = LOGIN_URL) -> list[dict]:
 
 
 def _cookie_expiry(cookies: list[dict]) -> int:
-    """Newest expiry among the captcha cookies; -1 means a session cookie (no expiry)."""
-    expiries = [c.get("expires", -1) for c in cookies if c["name"] in split_cookies(cookies)]
+    """Newest expiry among the captcha cookies; -1 means a session cookie (no expiry).
+
+    Playwright reports expires as a float; the file stores an int so the freshness gate
+    (expiry_from_file, which parses ints) can read it back.
+    """
+    expiries = [int(c.get("expires", -1)) for c in cookies if c["name"] in split_cookies(cookies)]
     return max(expiries, default=-1)
 
 

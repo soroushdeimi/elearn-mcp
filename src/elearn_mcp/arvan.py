@@ -1,5 +1,6 @@
 """Solve the ArvanCloud __arcsjs challenge page with a node subprocess."""
 
+import hashlib
 import importlib.resources
 import json
 import os
@@ -21,6 +22,18 @@ CAPTCHA_HINT = (
 
 class ChallengeError(Exception):
     pass
+
+
+class CaptchaError(Exception):
+    """Base of the errors a client raises when Arvan serves the captcha page.
+
+    sso.LoginError and moodle.MoodleError both inherit it, so a caller can catch one
+    type without importing both modules.
+    """
+
+
+class CaptchaNeeded(CaptchaError):
+    """Arvan served the captcha page: only a person can pass it."""
 
 
 def is_challenge(html: str) -> bool:
@@ -95,6 +108,16 @@ def browser_cookies() -> dict[str, str]:
     if raw is None and COOKIE_FILE.is_file():
         raw = COOKIE_FILE.read_text()
     return cookie_lines(raw)
+
+
+def token_generation() -> str:
+    """Identity of the stored captcha cookies: a hash, so the token stays out of logs.
+
+    Two solves give two different values, so this changes exactly when a person solves
+    the captcha again. Empty when no cookie is stored.
+    """
+    pairs = "; ".join(f"{name}={value}" for name, value in sorted(browser_cookies().items()))
+    return hashlib.sha256(pairs.encode()).hexdigest()[:16]
 
 
 def solve(html: str, node: str = "node", timeout: float = 10.0) -> dict[str, str]:

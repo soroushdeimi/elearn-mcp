@@ -9,12 +9,20 @@ import time
 
 import httpx
 
-from elearn_mcp import course, info, moodle, notify
+from elearn_mcp import arvan, course, info, moodle, notify
 
 STATE_PATH = pathlib.Path(os.environ.get("HOME", "~")) / ".local/state/elearn-mcp/state.json"
 
 
 KINDS = ("new_assignment", "due_soon", "new_grade", "new_notification", "new_material")
+
+# top-level state key holding the generation we already asked a person about
+CAPTCHA_KEY = "captcha"
+
+CAPTCHA_MESSAGE = (
+    "🔒 کپچا لازم است — `elearn-arvan-login --force --manual` را اجرا کنید "
+    "و بعد از حل کپچا، sync سر خود ادامه می‌یابد."
+)
 
 
 def collect(accounts, now: int, kinds=KINDS) -> dict:
@@ -173,6 +181,14 @@ def _save_state(state_path: pathlib.Path, state: dict) -> None:
     os.replace(tmp, state_path)
 
 
+def _ask_for_captcha(state: dict, channels: list[str], send) -> None:
+    """Send the captcha hint once per stored credential generation."""
+    generation = arvan.token_generation()
+    if state.get(CAPTCHA_KEY, {}).get("notified") != generation:
+        send(CAPTCHA_MESSAGE, channels)
+        state[CAPTCHA_KEY] = {"notified": generation}
+
+
 def run_once(
     accounts,
     state_path: pathlib.Path,
@@ -183,8 +199,15 @@ def run_once(
     due_within_s: int = 86400,
 ) -> list[dict]:
     now = int(time.time()) if now is None else now
-    state = _load_state(pathlib.Path(state_path))
-    snapshot = collect(accounts, now, kinds)
+    state_path = pathlib.Path(state_path)
+    state = _load_state(state_path)
+    try:
+        snapshot = collect(accounts, now, kinds)
+    except arvan.CaptchaNeeded:
+        # a person must solve the captcha; keep the last good snapshot for the diff
+        _ask_for_captcha(state, channels, send)
+        _save_state(state_path, state)
+        return []
     multi = len(snapshot) > 1
     events = []
     for account, new in snapshot.items():
@@ -205,7 +228,9 @@ def run_once(
             "courses": new["courses"],
             "sent": old.get("sent", []),
         }
-    _save_state(pathlib.Path(state_path), state)
+    # an authenticated round means the token works again
+    state.pop(CAPTCHA_KEY, None)
+    _save_state(state_path, state)
     return events
 
 

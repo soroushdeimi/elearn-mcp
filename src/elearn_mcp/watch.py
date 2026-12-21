@@ -200,7 +200,11 @@ def _ask_for_captcha(state: dict, channels: list[str], send) -> None:
 def _fetch_new_files(accounts, account: str, events: list[dict]) -> None:
     """Download each new file and send it to Telegram, best effort."""
     course_ids = sorted(
-        {int(e["key"].split(":")[1]) for e in events if e["kind"] == "new_material"}
+        {
+            int(e["key"].split(":")[1])
+            for e in events
+            if e["kind"] == "new_material" and e.get("account") == account
+        }
     )
     for course_id in course_ids:
         dest = MATERIALS_DIR / account / str(course_id)

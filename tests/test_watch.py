@@ -674,3 +674,37 @@ def test_new_material_is_downloaded_and_sent(tmp_path, monkeypatch):
     assert [e["kind"] for e in events] == ["new_material"]
     assert downloaded == [(3, "resource", watch.MATERIALS_DIR / "12345" / "10")]
     assert sent_files == [watch.MATERIALS_DIR / "12345" / "10" / "slide.pdf"]
+
+
+def test_only_the_owners_account_files_are_downloaded(tmp_path, monkeypatch):
+    """Two accounts: each account's new file goes to its own directory."""
+    state_path = tmp_path / "state.json"
+    before = {
+        "111": snap(courses={10: course(items={"1": "a"})}),
+        "222": snap(courses={20: course(items={"1": "a"})}),
+    }
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: before)
+    watch.run_once(FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+
+    after = {
+        "111": snap(courses={10: course(items={"1": "a", "3": "x"})}),
+        "222": snap(courses={20: course(items={"1": "a", "4": "y"})}),
+    }
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: after)
+    sections = {
+        10: [{"items": [{"cmid": 3, "name": "x", "module": "resource", "visible": True}]}],
+        20: [{"items": [{"cmid": 4, "name": "y", "module": "resource", "visible": True}]}],
+    }
+    monkeypatch.setattr(watch.course, "contents", lambda s, cid: sections[cid])
+    downloaded = []
+    monkeypatch.setattr(
+        watch.course,
+        "download_module",
+        lambda s, cmid, module, dest: downloaded.append((cmid, str(dest))) or [],
+    )
+    monkeypatch.setattr(watch.notify, "telegram_document", lambda path: None)
+    watch.run_once(FakeAccounts(after), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+    assert downloaded == [
+        (3, str(watch.MATERIALS_DIR / "111" / "10")),
+        (4, str(watch.MATERIALS_DIR / "222" / "20")),
+    ]

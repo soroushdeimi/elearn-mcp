@@ -9,12 +9,28 @@ import time
 
 import httpx
 
-from elearn_mcp import course, info, moodle, notify
+from elearn_mcp import arvan, course, info, moodle, notify
 
 STATE_PATH = pathlib.Path(os.environ.get("HOME", "~")) / ".local/state/elearn-mcp/state.json"
+# same default as server.py, so the watcher and the MCP server share the files
+MATERIALS_DIR = pathlib.Path(
+    os.environ.get(
+        "ELEARN_MATERIALS_DIR", pathlib.Path("~/Documents/elearn/materials").expanduser()
+    )
+)
 
 
 KINDS = ("new_assignment", "due_soon", "new_grade", "new_notification", "new_material")
+
+DOWNLOADABLE = ("resource", "folder")
+
+# top-level state key holding the generation we already asked a person about
+CAPTCHA_KEY = "captcha"
+
+CAPTCHA_MESSAGE = (
+    "🔒 کپچا لازم است — `elearn-arvan-login --force --manual` را اجرا کنید "
+    "و بعد از حل کپچا، sync سر خود ادامه می‌یابد."
+)
 
 
 def collect(accounts, now: int, kinds=KINDS) -> dict:
@@ -33,6 +49,8 @@ def collect(accounts, now: int, kinds=KINDS) -> dict:
         for c in course_list:
             try:
                 sections = accounts.run(account, lambda s, cid=c["id"]: course.contents(s, cid))
+            except arvan.CaptchaNeeded:
+                raise
             except (moodle.MoodleError, httpx.HTTPError, KeyError, ValueError) as e:
                 # one broken course must not stop the round; it is treated as new next time
                 print(f"skipping course {c['id']}: {e!r}", file=sys.stderr)
@@ -173,6 +191,45 @@ def _save_state(state_path: pathlib.Path, state: dict) -> None:
     os.replace(tmp, state_path)
 
 
+def _ask_for_captcha(state: dict, channels: list[str], send) -> None:
+    """Send the captcha hint once per stored credential generation."""
+    generation = arvan.token_generation()
+    if state.get(CAPTCHA_KEY, {}).get("notified") != generation:
+        send(CAPTCHA_MESSAGE, channels)
+        state[CAPTCHA_KEY] = {"notified": generation}
+
+
+def _fetch_new_files(accounts, account: str, events: list[dict]) -> None:
+    """Download each new file and send it to Telegram, best effort."""
+    course_ids = sorted(
+        {
+            int(e["key"].split(":")[1])
+            for e in events
+            if e["kind"] == "new_material" and e.get("account") == account
+        }
+    )
+    for course_id in course_ids:
+        dest = MATERIALS_DIR / account / str(course_id)
+        try:
+            sections = accounts.run(account, lambda s, cid=course_id: course.contents(s, cid))
+        except (moodle.MoodleError, httpx.HTTPError, KeyError, ValueError) as e:
+            print(f"skipping course {course_id} download: {e!r}", file=sys.stderr)
+            continue
+        for item in (i for s in sections for i in s["items"]):
+            if item["module"] not in DOWNLOADABLE:
+                continue
+            try:
+                for path in accounts.run(
+                    account,
+                    lambda s, cmid=item["cmid"], mod=item["module"], d=dest: course.download_module(
+                        s, cmid, mod, d
+                    ),
+                ):
+                    notify.telegram_document(path)
+            except (moodle.MoodleError, ValueError, httpx.HTTPError, notify.NotifyError) as e:
+                print(f"skipping cmid {item['cmid']}: {e!r}", file=sys.stderr)
+
+
 def run_once(
     accounts,
     state_path: pathlib.Path,
@@ -183,8 +240,15 @@ def run_once(
     due_within_s: int = 86400,
 ) -> list[dict]:
     now = int(time.time()) if now is None else now
-    state = _load_state(pathlib.Path(state_path))
-    snapshot = collect(accounts, now, kinds)
+    state_path = pathlib.Path(state_path)
+    state = _load_state(state_path)
+    try:
+        snapshot = collect(accounts, now, kinds)
+    except arvan.CaptchaNeeded:
+        # a person must solve the captcha; keep the last good snapshot for the diff
+        _ask_for_captcha(state, channels, send)
+        _save_state(state_path, state)
+        return []
     multi = len(snapshot) > 1
     events = []
     for account, new in snapshot.items():
@@ -205,7 +269,11 @@ def run_once(
             "courses": new["courses"],
             "sent": old.get("sent", []),
         }
-    _save_state(pathlib.Path(state_path), state)
+    # an authenticated round means the token works again
+    state.pop(CAPTCHA_KEY, None)
+    _save_state(state_path, state)
+    for account in snapshot:
+        _fetch_new_files(accounts, account, events)
     return events
 
 

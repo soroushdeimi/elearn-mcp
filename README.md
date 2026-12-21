@@ -62,15 +62,47 @@ ELEARN_2CAPTCHA_KEY=<key> uv run elearn-arvan-login   # headless; exit 2 and a h
 Either way only the captcha cookies (`__arcs*` and `arcaptchac`) are written to
 `~/.config/elearn-mcp/arvan_cookies` (mode 600, with a `# expires=` line). The MCP tools read
 them from there or from `$ELEARN_ARVAN_COOKIES`. If the stored cookie is still fresh the
-script opens no browser. `sso.fetch` and the Moodle client raise the same hint instead of
-opening a browser themselves.
+script opens no browser — use `--force` to open it anyway. `sso.fetch` and the Moodle client
+raise the same hint instead of opening a browser themselves.
+
+## Unattended sync
+```sh
+uv run elearn-watch --channels telegram --interval 900
+```
+What is automatic, measured on 2026-12-21:
+
+| Step | Cost | Evidence |
+|---|---|---|
+| One watcher round (2 student ids, 17 courses) | 27 requests, 5.2–6.6 s | `watch.collect` |
+| Re-download a course already on disk | 0.78 s (14 skipped, 2 new) | `materials.download_course` |
+| One course contents call | 0.12 s, 1 request | `course.contents` |
+| A fresh SSO login (`ids()` + `session()`) | 2.32 s | `Accounts` |
+| A blocked round (captcha page) | 1 request, 0.06 s | `watch.run_once` |
+
+The `arcaptchac` cookie is **not** extended by use: 13 authenticated responses carried
+zero `Set-Cookie` headers, so there is no keep-alive interval to run. One solve was
+accepted for between 52.6 min and 85.1 min, although the cookie's own `Max-Age` is
+9000 s (`window.AR_Age`), so the file's `# expires=` line is a hint, not proof that the
+server still accepts the token.
+
+What still needs a person: solving the captcha. When Arvan serves the captcha page the
+watcher sends one Telegram message (`elearn-arvan-login --force --manual`), stays quiet
+until the token changes, and keeps the last good snapshot — so everything that happened
+while it was blocked is reported on the first round after the solve. A round that
+authenticates clears that state.
+
+Moodle web services are off on this site (`login/token.php` says so and
+`admin/tool/mobile/launch.php` is a 404), so there is no `wstoken`: every read goes
+through the session-cookie AJAX path.
 
 ## Watcher
 ```sh
 uv run elearn-watch --channels macos,telegram --interval 900   # --once for a single round
 ```
 Sends one Persian message per change: new assignment, deadline within 24 h (once), new grade,
-new site notification, new course file. State: `~/.local/state/elearn-mcp/state.json`.
+new site notification, new course file. A new `resource` or `folder` file is also downloaded
+into `~/Documents/elearn/materials/<account>/<course>/` and sent to Telegram as a document.
+State: `~/.local/state/elearn-mcp/state.json`.
 The first round only reports close deadlines, so it does not flood.
 
 ## Background jobs (Celery + Redis)

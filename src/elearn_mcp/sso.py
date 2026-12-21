@@ -19,7 +19,12 @@ USER_AGENT = (
 )
 
 
-class LoginError(Exception):
+class LoginError(arvan.CaptchaError):
+    pass
+
+
+# also a LoginError, so existing callers keep catching that type
+class CaptchaNeeded(arvan.CaptchaNeeded, LoginError):
     pass
 
 
@@ -72,7 +77,7 @@ def fetch(client: httpx.Client, method: str, url: str, **kw) -> httpx.Response:
         retries += 1
         resp = client.request(method, url, **kw)
     if arvan.is_captcha(resp.text):
-        raise LoginError(arvan.CAPTCHA_HINT)
+        raise CaptchaNeeded(arvan.CAPTCHA_HINT)
     if arvan.is_challenge(resp.text):
         for name, value in arvan.solve(resp.text).items():
             client.cookies.set(name, value, domain=".ut.ac.ir", path="/")

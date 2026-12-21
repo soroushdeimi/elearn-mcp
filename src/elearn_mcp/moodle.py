@@ -11,7 +11,7 @@ BASE = "https://elearn.ut.ac.ir"
 SESSION_EXPIRED_CODES = {"servicerequireslogin", "invalidsesskey", "requireloginerror"}
 
 
-class MoodleError(Exception):
+class MoodleError(arvan.CaptchaError):
     def __init__(self, message: str, errorcode: str | None = None):
         super().__init__(message)
         self.errorcode = errorcode
@@ -21,10 +21,15 @@ class SessionExpired(MoodleError):
     pass
 
 
+# also a MoodleError, so existing callers keep catching that type
+class CaptchaNeeded(arvan.CaptchaNeeded, MoodleError):
+    pass
+
+
 def _request(session, method: str, url: str, **kw) -> httpx.Response:
     response = session.client.request(method, url, **kw)
     if arvan.is_captcha(response.text):
-        raise MoodleError(arvan.CAPTCHA_HINT)
+        raise CaptchaNeeded(arvan.CAPTCHA_HINT)
     if arvan.is_challenge(response.text):
         # challenge cookie lives 900 s, so any request can hit it
         cookies = arvan.solve(response.text)

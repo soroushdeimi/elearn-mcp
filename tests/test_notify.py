@@ -183,3 +183,18 @@ def test_secret_without_keychain_returns_none(monkeypatch):
 def test_send_rejects_channels_string():
     with pytest.raises(notify.NotifyError, match="must be a list"):
         notify.send("hi", "telegram")
+
+
+@respx.mock
+def test_telegram_document_uploads_the_file(monkeypatch, tmp_path):
+    path = tmp_path / "slide.pdf"
+    path.write_bytes(b"%PDF-1.4 fake")
+    route = respx.post("https://api.telegram.org/botTOKEN123/sendDocument").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    notify.telegram_document(path, token="TOKEN123", chat_id="42")
+    request = route.calls.last.request
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    body = request.content
+    assert b'filename="slide.pdf"' in body
+    assert b"%PDF-1.4 fake" in body

@@ -1,6 +1,8 @@
 import json
 
-from elearn_mcp import watch
+import pytest
+
+from elearn_mcp import arvan, sso, watch
 
 NOW = 1_700_000_000
 
@@ -223,6 +225,16 @@ def test_run_once_sends_each_change_on_second_run(tmp_path, monkeypatch):
     monkeypatch.setattr(watch, "collect", lambda accounts, now, due_within_s=86400: first)
     watch.run_once(FakeAccounts(first), state_path, ["macos"], now=NOW, send=lambda text, ch: None)
     monkeypatch.setattr(watch, "collect", lambda accounts, now, due_within_s=86400: second)
+    # the new file is downloaded and sent in the same round
+    monkeypatch.setattr(
+        watch.course,
+        "contents",
+        lambda s, cid: [
+            {"items": [{"cmid": 2, "name": "b", "module": "resource", "visible": True}]}
+        ],
+    )
+    monkeypatch.setattr(watch.course, "download_module", lambda s, cmid, module, dest: [])
+    monkeypatch.setattr(watch.notify, "telegram_document", lambda path: None)
     sent = []
 
     def record(text, ch):
@@ -452,8 +464,6 @@ def test_run_once_sends_only_selected_kinds_and_uses_due_window(tmp_path, monkey
 
 
 def test_main_rejects_bad_events_and_due_hours(monkeypatch):
-    import pytest
-
     monkeypatch.setattr(
         "elearn_mcp.accounts.load_credentials", lambda: pytest.fail("must fail before login")
     )
@@ -463,3 +473,267 @@ def test_main_rejects_bad_events_and_due_hours(monkeypatch):
         watch.main(["--once", "--events", " , "])
     with pytest.raises(SystemExit):
         watch.main(["--once", "--due-hours", "0"])
+
+
+def captcha_hint_error():
+    """The error the login path raises when Arvan serves the captcha page."""
+    return sso.CaptchaNeeded(arvan.CAPTCHA_HINT)
+
+
+def test_captcha_block_sends_one_message_and_keeps_the_old_snapshot(tmp_path, monkeypatch):
+    """A blocked round notifies once and leaves the last good snapshot untouched."""
+    state_path = tmp_path / "state.json"
+    good = {"12345": snap(deadlines=[deadline(1, due=NOW + 3600)])}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: good)
+    watch.run_once(FakeAccounts(good), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+
+    def blocked(accounts, now, kinds):
+        raise captcha_hint_error()
+
+    monkeypatch.setattr(watch, "collect", blocked)
+    monkeypatch.setattr(watch.arvan, "token_generation", lambda: "gen-a")
+    sent = []
+    events = watch.run_once(
+        FakeAccounts(good), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert events == []
+    assert sent == [watch.CAPTCHA_MESSAGE]
+    # the last successful snapshot is still there for the next good round to diff
+    state = json.loads(state_path.read_text())
+    assert state["12345"]["deadlines"] == good["12345"]["deadlines"]
+    assert state[watch.CAPTCHA_KEY] == {"notified": "gen-a"}
+
+
+def test_captcha_block_does_not_repeat_the_message(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    monkeypatch.setattr(watch.arvan, "token_generation", lambda: "gen-a")
+
+    def blocked(accounts, now, kinds):
+        raise captcha_hint_error()
+
+    monkeypatch.setattr(watch, "collect", blocked)
+    sent = []
+    for _ in range(3):
+        watch.run_once(
+            FakeAccounts({}), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+        )
+    assert sent == [watch.CAPTCHA_MESSAGE]
+
+
+def test_captcha_message_is_sent_again_for_a_new_generation(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    generations = iter(["gen-a", "gen-a", "gen-b"])
+    monkeypatch.setattr(watch.arvan, "token_generation", lambda: next(generations))
+
+    def blocked(accounts, now, kinds):
+        raise captcha_hint_error()
+
+    monkeypatch.setattr(watch, "collect", blocked)
+    sent = []
+    for _ in range(3):
+        watch.run_once(
+            FakeAccounts({}), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+        )
+    assert len(sent) == 2
+    assert json.loads(state_path.read_text())[watch.CAPTCHA_KEY] == {"notified": "gen-b"}
+
+
+def test_captcha_state_survives_a_restart(tmp_path, monkeypatch):
+    """The notified generation is persisted, so a restarted watcher stays quiet."""
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({watch.CAPTCHA_KEY: {"notified": "gen-a"}}))
+    monkeypatch.setattr(watch.arvan, "token_generation", lambda: "gen-a")
+
+    def blocked(accounts, now, kinds):
+        raise captcha_hint_error()
+
+    monkeypatch.setattr(watch, "collect", blocked)
+    sent = []
+    watch.run_once(
+        FakeAccounts({}), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert sent == []
+
+
+def test_successful_round_clears_the_captcha_state(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                watch.CAPTCHA_KEY: {"notified": "gen-a"},
+                "12345": snap(deadlines=[deadline(1, due=NOW + 200000)]),
+            }
+        )
+    )
+    snapshot = {"12345": snap(deadlines=[deadline(1, due=NOW + 200000)])}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: snapshot)
+    watch.run_once(
+        FakeAccounts(snapshot), state_path, ["telegram"], now=NOW, send=lambda t, c: None
+    )
+    assert watch.CAPTCHA_KEY not in json.loads(state_path.read_text())
+
+
+def test_ordinary_error_still_raises(tmp_path, monkeypatch):
+    """A network error is not a captcha block: it must not be swallowed."""
+    state_path = tmp_path / "state.json"
+    snapshot = {"12345": snap()}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: snapshot)
+
+    def broken(accounts, now, kinds):
+        raise OSError("network down")
+
+    monkeypatch.setattr(watch, "collect", broken)
+    sent = []
+    with pytest.raises(OSError):
+        watch.run_once(
+            FakeAccounts(snapshot),
+            state_path,
+            ["telegram"],
+            now=NOW,
+            send=lambda t, c: sent.append(t),
+        )
+    assert sent == []
+
+
+def test_moodle_error_from_a_download_is_not_a_captcha_block(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    snapshot = {"12345": snap()}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: snapshot)
+
+    def broken(accounts, now, kinds):
+        raise watch.moodle.MoodleError("bad response", "brokenpage")
+
+    monkeypatch.setattr(watch, "collect", broken)
+    with pytest.raises(watch.moodle.MoodleError):
+        watch.run_once(
+            FakeAccounts(snapshot), state_path, ["telegram"], now=NOW, send=lambda t, c: None
+        )
+
+
+def test_work_done_while_blocked_is_reported_after_the_solve(tmp_path, monkeypatch):
+    """Nothing is lost while the owner sleeps: the next good round sends the backlog."""
+    state_path = tmp_path / "state.json"
+    before = {"12345": snap(deadlines=[deadline(1, due=NOW + 200000)])}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: before)
+    watch.run_once(FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+
+    def blocked(accounts, now, kinds):
+        raise captcha_hint_error()
+
+    monkeypatch.setattr(watch, "collect", blocked)
+    sent = []
+    watch.run_once(
+        FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert sent == [watch.CAPTCHA_MESSAGE]
+
+    # a new assignment appeared while the captcha was unsolved
+    after = {
+        "12345": snap(deadlines=[deadline(1, due=NOW + 200000), deadline(2, due=NOW + 200000)])
+    }
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: after)
+    sent.clear()
+    events = watch.run_once(
+        FakeAccounts(after), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert [e["kind"] for e in events] == ["new_assignment"]
+    assert len(sent) == 1
+
+
+def test_new_material_is_downloaded_and_sent(tmp_path, monkeypatch):
+    """A new file is downloaded and sent to Telegram in the same round."""
+    state_path = tmp_path / "state.json"
+    before = {"12345": snap(courses={10: course(items={"1": "a"})})}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: before)
+    watch.run_once(FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+
+    after = {"12345": snap(courses={10: course(items={"1": "a", "3": "slide"})})}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: after)
+    sections = [
+        {
+            "number": 1,
+            "title": "t",
+            "visible": True,
+            "items": [{"cmid": 3, "name": "slide", "module": "resource", "visible": True}],
+        }
+    ]
+    monkeypatch.setattr(watch.course, "contents", lambda s, cid: sections)
+    downloaded = []
+    monkeypatch.setattr(
+        watch.course,
+        "download_module",
+        lambda s, cmid, module, dest: (
+            downloaded.append((cmid, module, dest)) or [dest / "slide.pdf"]
+        ),
+    )
+    sent_files = []
+    monkeypatch.setattr(watch.notify, "telegram_document", lambda path: sent_files.append(path))
+    events = watch.run_once(
+        FakeAccounts(after), state_path, ["telegram"], now=NOW, send=lambda t, c: None
+    )
+    assert [e["kind"] for e in events] == ["new_material"]
+    assert downloaded == [(3, "resource", watch.MATERIALS_DIR / "12345" / "10")]
+    assert sent_files == [watch.MATERIALS_DIR / "12345" / "10" / "slide.pdf"]
+
+
+def test_only_the_owners_account_files_are_downloaded(tmp_path, monkeypatch):
+    """Two accounts: each account's new file goes to its own directory."""
+    state_path = tmp_path / "state.json"
+    before = {
+        "111": snap(courses={10: course(items={"1": "a"})}),
+        "222": snap(courses={20: course(items={"1": "a"})}),
+    }
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: before)
+    watch.run_once(FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+
+    after = {
+        "111": snap(courses={10: course(items={"1": "a", "3": "x"})}),
+        "222": snap(courses={20: course(items={"1": "a", "4": "y"})}),
+    }
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: after)
+    sections = {
+        10: [{"items": [{"cmid": 3, "name": "x", "module": "resource", "visible": True}]}],
+        20: [{"items": [{"cmid": 4, "name": "y", "module": "resource", "visible": True}]}],
+    }
+    monkeypatch.setattr(watch.course, "contents", lambda s, cid: sections[cid])
+    downloaded = []
+    monkeypatch.setattr(
+        watch.course,
+        "download_module",
+        lambda s, cmid, module, dest: downloaded.append((cmid, str(dest))) or [],
+    )
+    monkeypatch.setattr(watch.notify, "telegram_document", lambda path: None)
+    watch.run_once(FakeAccounts(after), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+    assert downloaded == [
+        (3, str(watch.MATERIALS_DIR / "111" / "10")),
+        (4, str(watch.MATERIALS_DIR / "222" / "20")),
+    ]
+
+
+def test_captcha_mid_round_is_not_swallowed_by_a_broken_course(tmp_path, monkeypatch):
+    """A captcha on one course must reach the watcher, not look like a broken course."""
+    state_path = tmp_path / "state.json"
+
+    class A:
+        def ids(self):
+            return ["1001"]
+
+        def run(self, account, fn):
+            return fn(None)
+
+    monkeypatch.setattr(watch.moodle, "deadlines", lambda *a, **k: [])
+    monkeypatch.setattr(watch.info, "grades", lambda *a, **k: [])
+    monkeypatch.setattr(watch.info, "notifications", lambda *a, **k: [])
+    monkeypatch.setattr(watch.moodle, "courses", lambda *a, **k: [{"id": 10, "fullname": "C1"}])
+
+    def blocked(*a, **k):
+        raise watch.moodle.CaptchaNeeded(arvan.CAPTCHA_HINT)
+
+    monkeypatch.setattr(watch.course, "contents", blocked)
+    sent = []
+    events = watch.run_once(
+        A(), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert events == []
+    assert sent == [watch.CAPTCHA_MESSAGE]
+    assert watch.CAPTCHA_KEY in json.loads(state_path.read_text())

@@ -1,6 +1,7 @@
 """Notification channels: macOS notification, Telegram, Kavenegar SMS."""
 
 import os
+import pathlib
 import subprocess
 
 import httpx
@@ -57,6 +58,31 @@ def telegram(text: str, token: str | None = None, chat_id: str | None = None) ->
         data = response.json()
     except (httpx.HTTPError, ValueError) as e:
         raise NotifyError(f"telegram request failed: {e.__class__.__name__}") from e
+    if response.status_code >= 400 or not data.get("ok"):
+        raise NotifyError(f"telegram: {data.get('description', f'HTTP {response.status_code}')}")
+
+
+# an 18 MB upload measured 33 s, longer than TIMEOUT
+DOCUMENT_TIMEOUT = 180
+
+
+def telegram_document(path, token: str | None = None, chat_id: str | None = None) -> None:
+    """Send one file to Telegram as a document."""
+    token = token or secret("TELEGRAM_BOT_TOKEN")
+    chat_id = chat_id or secret("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        raise NotifyError("telegram is not configured: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
+    path = pathlib.Path(path)
+    try:
+        response = httpx.post(
+            f"https://api.telegram.org/bot{token}/sendDocument",
+            data={"chat_id": chat_id},
+            files={"document": (path.name, path.read_bytes())},
+            timeout=DOCUMENT_TIMEOUT,
+        )
+        data = response.json()
+    except (httpx.HTTPError, ValueError, OSError) as e:
+        raise NotifyError(f"telegram upload failed: {e.__class__.__name__}") from e
     if response.status_code >= 400 or not data.get("ok"):
         raise NotifyError(f"telegram: {data.get('description', f'HTTP {response.status_code}')}")
 

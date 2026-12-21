@@ -782,3 +782,25 @@ def test_no_secret_value_is_ever_printed(tmp_path, monkeypatch, capsys):
     out, err = capsys.readouterr()
     for secret in ("b2", "TOKENTOK", "SECRETKEY"):
         assert secret not in out + err
+
+
+def test_force_opens_the_browser_even_when_the_saved_expiry_is_fresh(tmp_path, monkeypatch):
+    fresh_cookie_file(tmp_path, monkeypatch)
+    opened = []
+
+    def fake_open(_url, **_kw):
+        opened.append(1)
+        return [{"name": "__arcsrcc", "value": "b2"}]
+
+    code = login.main(open_browser=fake_open, argv=["--force", "--manual"])
+    assert code == 0
+    assert opened == [1]
+
+
+def test_force_writes_the_new_cookie_over_the_fresh_one(tmp_path, monkeypatch):
+    fresh_cookie_file(tmp_path, monkeypatch)
+    code = login.main(
+        open_browser=lambda _u, **_k: [{"name": "__arcsrcc", "value": "new"}], argv=["--force"]
+    )
+    assert code == 0
+    assert "__arcsrcc=new" in (tmp_path / "arvan_cookies").read_text()

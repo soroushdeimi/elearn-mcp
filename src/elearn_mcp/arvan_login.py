@@ -290,8 +290,13 @@ def main(
         action="store_true",
         help="open a browser window and let a person solve the captcha (no API key needed)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="open the browser even when the saved cookie file claims to be fresh",
+    )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
-    if cookies_still_fresh():
+    if not args.force and cookies_still_fresh():
         print(f"saved cookies are fresh; names: {', '.join(sorted(saved_names(COOKIE_FILE)))}")
         return 0
     if open_browser is not None:

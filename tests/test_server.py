@@ -736,3 +736,15 @@ def test_jobs_unavailable_reaches_client(accounts, fake_jobs, monkeypatch):
 def test_data_dirs_default_to_absolute_paths():
     assert server.MATERIALS_DIR.is_absolute() or "ELEARN_MATERIALS_DIR" in os.environ
     assert server.DATA_DIR.is_absolute()
+
+
+def test_watch_now_reports_the_captcha_hint(accounts, monkeypatch):
+    """A blocked round reaches the client as the captcha hint, not as a crash."""
+    from elearn_mcp import arvan
+
+    def blocked(acc, state_path, channels):
+        raise sso.CaptchaNeeded(arvan.CAPTCHA_HINT)
+
+    monkeypatch.setattr(watch, "run_once", blocked)
+    result = call_error("watch_now")
+    assert "elearn-arvan-login" in result

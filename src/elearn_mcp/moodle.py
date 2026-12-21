@@ -23,8 +23,7 @@ class SessionExpired(MoodleError):
 
 # also a MoodleError, so existing callers keep catching that type
 class CaptchaNeeded(arvan.CaptchaNeeded, MoodleError):
-    def __init__(self, message: str, errorcode: str | None = None):
-        super().__init__(message, errorcode)
+    pass
 
 
 def _request(session, method: str, url: str, **kw) -> httpx.Response:

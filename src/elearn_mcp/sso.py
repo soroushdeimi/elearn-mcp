@@ -39,8 +39,10 @@ class Session:
 
 def new_client() -> httpx.Client:
     client = httpx.Client(follow_redirects=True, timeout=30.0, headers={"User-Agent": USER_AGENT})
-    for name, value in arvan.browser_cookies().items():
+    browser_cookies = arvan.browser_cookies()
+    for name, value in browser_cookies.items():
         client.cookies.set(name, value, domain=".ut.ac.ir", path="/")
+    client._elearn_browser_cookies = browser_cookies
     return client
 
 
@@ -147,7 +149,16 @@ def _post_picker(client: httpx.Client, page: httpx.Response, student_id: str) ->
 
 def clone_sso_cookies(client: httpx.Client) -> httpx.Client:
     new = new_client()
+    previous_browser_cookies = getattr(client, "_elearn_browser_cookies", {})
+    refreshed_names = {
+        name
+        for name, value in new._elearn_browser_cookies.items()
+        if value != previous_browser_cookies.get(name)
+    }
     for cookie in client.cookies.jar:
+        # A newly supplied browser cookie takes precedence over the old session's copy.
+        if cookie.name in refreshed_names:
+            continue
         keep = "sso1.ut.ac.ir" in cookie.domain or cookie.name.startswith("__arcs")
         if cookie.name in arvan.WATCH_COOKIE_NAMES:
             keep = True

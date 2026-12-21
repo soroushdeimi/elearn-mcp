@@ -254,6 +254,28 @@ def test_clone_sso_cookies_keeps_the_captcha_token_cookie():
     assert "MoodleSession" not in clone.cookies
 
 
+def test_clone_sso_cookies_keeps_newly_supplied_browser_cookie(monkeypatch):
+    monkeypatch.setattr(arvan, "browser_cookies", lambda: {"arcaptchac": "old"})
+    client = sso.new_client()
+    client.cookies.set("sso_session", "session", domain="sso1.ut.ac.ir", path="/")
+    monkeypatch.setattr(arvan, "browser_cookies", lambda: {"arcaptchac": "new"})
+
+    clone = sso.clone_sso_cookies(client)
+
+    assert clone.cookies["arcaptchac"] == "new"
+    assert clone.cookies["sso_session"] == "session"
+
+
+def test_clone_sso_cookies_preserves_server_update_if_browser_source_unchanged(monkeypatch):
+    monkeypatch.setattr(arvan, "browser_cookies", lambda: {"arcaptchac": "original"})
+    client = sso.new_client()
+    client.cookies.set("arcaptchac", "updated", domain=".ut.ac.ir", path="/")
+
+    clone = sso.clone_sso_cookies(client)
+
+    assert clone.cookies["arcaptchac"] == "updated"
+
+
 def test_parse_cfg_missing_raises():
     with pytest.raises(sso.LoginError, match="no M.cfg"):
         sso.parse_cfg("<html><body>no config</body></html>")

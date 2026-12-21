@@ -49,6 +49,8 @@ def collect(accounts, now: int, kinds=KINDS) -> dict:
         for c in course_list:
             try:
                 sections = accounts.run(account, lambda s, cid=c["id"]: course.contents(s, cid))
+            except arvan.CaptchaNeeded:
+                raise
             except (moodle.MoodleError, httpx.HTTPError, KeyError, ValueError) as e:
                 # one broken course must not stop the round; it is treated as new next time
                 print(f"skipping course {c['id']}: {e!r}", file=sys.stderr)

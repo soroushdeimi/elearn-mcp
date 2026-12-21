@@ -708,3 +708,32 @@ def test_only_the_owners_account_files_are_downloaded(tmp_path, monkeypatch):
         (3, str(watch.MATERIALS_DIR / "111" / "10")),
         (4, str(watch.MATERIALS_DIR / "222" / "20")),
     ]
+
+
+def test_captcha_mid_round_is_not_swallowed_by_a_broken_course(tmp_path, monkeypatch):
+    """A captcha on one course must reach the watcher, not look like a broken course."""
+    state_path = tmp_path / "state.json"
+
+    class A:
+        def ids(self):
+            return ["1001"]
+
+        def run(self, account, fn):
+            return fn(None)
+
+    monkeypatch.setattr(watch.moodle, "deadlines", lambda *a, **k: [])
+    monkeypatch.setattr(watch.info, "grades", lambda *a, **k: [])
+    monkeypatch.setattr(watch.info, "notifications", lambda *a, **k: [])
+    monkeypatch.setattr(watch.moodle, "courses", lambda *a, **k: [{"id": 10, "fullname": "C1"}])
+
+    def blocked(*a, **k):
+        raise watch.moodle.CaptchaNeeded(arvan.CAPTCHA_HINT)
+
+    monkeypatch.setattr(watch.course, "contents", blocked)
+    sent = []
+    events = watch.run_once(
+        A(), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert events == []
+    assert sent == [watch.CAPTCHA_MESSAGE]
+    assert watch.CAPTCHA_KEY in json.loads(state_path.read_text())

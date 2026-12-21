@@ -598,3 +598,33 @@ def test_moodle_error_from_a_download_is_not_a_captcha_block(tmp_path, monkeypat
         watch.run_once(
             FakeAccounts(snapshot), state_path, ["telegram"], now=NOW, send=lambda t, c: None
         )
+
+
+def test_work_done_while_blocked_is_reported_after_the_solve(tmp_path, monkeypatch):
+    """Nothing is lost while the owner sleeps: the next good round sends the backlog."""
+    state_path = tmp_path / "state.json"
+    before = {"12345": snap(deadlines=[deadline(1, due=NOW + 200000)])}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: before)
+    watch.run_once(FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+
+    def blocked(accounts, now, kinds):
+        raise captcha_hint_error()
+
+    monkeypatch.setattr(watch, "collect", blocked)
+    sent = []
+    watch.run_once(
+        FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert sent == [watch.CAPTCHA_MESSAGE]
+
+    # a new assignment appeared while the captcha was unsolved
+    after = {
+        "12345": snap(deadlines=[deadline(1, due=NOW + 200000), deadline(2, due=NOW + 200000)])
+    }
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: after)
+    sent.clear()
+    events = watch.run_once(
+        FakeAccounts(after), state_path, ["telegram"], now=NOW, send=lambda t, c: sent.append(t)
+    )
+    assert [e["kind"] for e in events] == ["new_assignment"]
+    assert len(sent) == 1

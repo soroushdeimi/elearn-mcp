@@ -12,9 +12,17 @@ import httpx
 from elearn_mcp import arvan, course, info, moodle, notify
 
 STATE_PATH = pathlib.Path(os.environ.get("HOME", "~")) / ".local/state/elearn-mcp/state.json"
+# same default as server.py, so the watcher and the MCP server share the files
+MATERIALS_DIR = pathlib.Path(
+    os.environ.get(
+        "ELEARN_MATERIALS_DIR", pathlib.Path("~/Documents/elearn/materials").expanduser()
+    )
+)
 
 
 KINDS = ("new_assignment", "due_soon", "new_grade", "new_notification", "new_material")
+
+DOWNLOADABLE = ("resource", "folder")
 
 # top-level state key holding the generation we already asked a person about
 CAPTCHA_KEY = "captcha"
@@ -189,6 +197,33 @@ def _ask_for_captcha(state: dict, channels: list[str], send) -> None:
         state[CAPTCHA_KEY] = {"notified": generation}
 
 
+def _fetch_new_files(accounts, account: str, events: list[dict]) -> None:
+    """Download each new file and send it to Telegram, best effort."""
+    course_ids = sorted(
+        {int(e["key"].split(":")[1]) for e in events if e["kind"] == "new_material"}
+    )
+    for course_id in course_ids:
+        dest = MATERIALS_DIR / account / str(course_id)
+        try:
+            sections = accounts.run(account, lambda s, cid=course_id: course.contents(s, cid))
+        except (moodle.MoodleError, httpx.HTTPError, KeyError, ValueError) as e:
+            print(f"skipping course {course_id} download: {e!r}", file=sys.stderr)
+            continue
+        for item in (i for s in sections for i in s["items"]):
+            if item["module"] not in DOWNLOADABLE:
+                continue
+            try:
+                for path in accounts.run(
+                    account,
+                    lambda s, cmid=item["cmid"], mod=item["module"], d=dest: course.download_module(
+                        s, cmid, mod, d
+                    ),
+                ):
+                    notify.telegram_document(path)
+            except (moodle.MoodleError, ValueError, httpx.HTTPError, notify.NotifyError) as e:
+                print(f"skipping cmid {item['cmid']}: {e!r}", file=sys.stderr)
+
+
 def run_once(
     accounts,
     state_path: pathlib.Path,
@@ -231,6 +266,8 @@ def run_once(
     # an authenticated round means the token works again
     state.pop(CAPTCHA_KEY, None)
     _save_state(state_path, state)
+    for account in snapshot:
+        _fetch_new_files(accounts, account, events)
     return events
 
 

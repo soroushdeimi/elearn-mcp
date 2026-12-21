@@ -225,6 +225,16 @@ def test_run_once_sends_each_change_on_second_run(tmp_path, monkeypatch):
     monkeypatch.setattr(watch, "collect", lambda accounts, now, due_within_s=86400: first)
     watch.run_once(FakeAccounts(first), state_path, ["macos"], now=NOW, send=lambda text, ch: None)
     monkeypatch.setattr(watch, "collect", lambda accounts, now, due_within_s=86400: second)
+    # the new file is downloaded and sent in the same round
+    monkeypatch.setattr(
+        watch.course,
+        "contents",
+        lambda s, cid: [
+            {"items": [{"cmid": 2, "name": "b", "module": "resource", "visible": True}]}
+        ],
+    )
+    monkeypatch.setattr(watch.course, "download_module", lambda s, cmid, module, dest: [])
+    monkeypatch.setattr(watch.notify, "telegram_document", lambda path: None)
     sent = []
 
     def record(text, ch):
@@ -628,3 +638,39 @@ def test_work_done_while_blocked_is_reported_after_the_solve(tmp_path, monkeypat
     )
     assert [e["kind"] for e in events] == ["new_assignment"]
     assert len(sent) == 1
+
+
+def test_new_material_is_downloaded_and_sent(tmp_path, monkeypatch):
+    """A new file is downloaded and sent to Telegram in the same round."""
+    state_path = tmp_path / "state.json"
+    before = {"12345": snap(courses={10: course(items={"1": "a"})})}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: before)
+    watch.run_once(FakeAccounts(before), state_path, ["telegram"], now=NOW, send=lambda t, c: None)
+
+    after = {"12345": snap(courses={10: course(items={"1": "a", "3": "slide"})})}
+    monkeypatch.setattr(watch, "collect", lambda accounts, now, kinds: after)
+    sections = [
+        {
+            "number": 1,
+            "title": "t",
+            "visible": True,
+            "items": [{"cmid": 3, "name": "slide", "module": "resource", "visible": True}],
+        }
+    ]
+    monkeypatch.setattr(watch.course, "contents", lambda s, cid: sections)
+    downloaded = []
+    monkeypatch.setattr(
+        watch.course,
+        "download_module",
+        lambda s, cmid, module, dest: (
+            downloaded.append((cmid, module, dest)) or [dest / "slide.pdf"]
+        ),
+    )
+    sent_files = []
+    monkeypatch.setattr(watch.notify, "telegram_document", lambda path: sent_files.append(path))
+    events = watch.run_once(
+        FakeAccounts(after), state_path, ["telegram"], now=NOW, send=lambda t, c: None
+    )
+    assert [e["kind"] for e in events] == ["new_material"]
+    assert downloaded == [(3, "resource", watch.MATERIALS_DIR / "12345" / "10")]
+    assert sent_files == [watch.MATERIALS_DIR / "12345" / "10" / "slide.pdf"]
